@@ -24,6 +24,31 @@ const pick = (v: any, values: string[]) => {
     return v;
 };
 const enc = new TextEncoder();
+const toOrigin = (v: string | null) => {
+    if (!v) return null;
+    try {
+        return new URL(v).origin;
+    } catch {
+        return null;
+    }
+};
+
+const firstHeaderValue = (v: string | null) => v?.split(',')[0]?.trim() || '';
+
+function allowedOrigin(req: Request) {
+    const allowed = new Set<string>([requestOrigin(), toOrigin(req.url)].filter(Boolean) as string[]);
+    const host = firstHeaderValue(req.headers.get('x-forwarded-host')) || firstHeaderValue(req.headers.get('host'));
+    const proto = firstHeaderValue(req.headers.get('x-forwarded-proto')) || (toOrigin(req.url)?.split(':')[0] || 'http');
+    if (host) {
+        allowed.add(`${proto}://${host}`);
+        allowed.add(`https://${host}`);
+        allowed.add(`http://${host}`);
+    }
+    const origin = toOrigin(req.headers.get('origin'));
+    if (origin) return allowed.has(origin);
+    const refererOrigin = toOrigin(req.headers.get('referer'));
+    return !!refererOrigin && allowed.has(refererOrigin);
+}
 
 async function digest(s: string) {
     return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s)))).map(x => x.toString(16).padStart(2, '0')).join('');
@@ -294,7 +319,7 @@ async function get(req: Request) {
 }
 
 async function post(req: Request) {
-    need(req.headers.get('origin') === requestOrigin(), 'طلب غير مسموح', 403);
+    need(allowedOrigin(req), 'طلب غير مسموح', 403);
     need(Number(req.headers.get('content-length') || 0) < 9000000, 'الملف كبير جدًا');
     const contentType = req.headers.get('content-type') || '';
     if (contentType.includes('multipart/form-data')) {
@@ -368,7 +393,8 @@ async function post(req: Request) {
         }
         need(str(d.name).length >= 3, 'اكتب الاسم كاملًا');
         need(d.password === d.confirm, 'كلمتا المرور غير متطابقتين');
-        let role = pick(d.role, ['student', 'parent', 'sheikh', 'assistant']);
+        const expectedRole = d.expected_role ? pick(d.expected_role, roles) : null;
+        let role = expectedRole === 'admin' ? 'admin' : pick(d.role, ['student', 'parent', 'sheikh', 'assistant']);
         if (action === 'setup') {
             need(!await one("SELECT id FROM users WHERE role='admin'"), 'تم إعداد الإدارة بالفعل', 403);
             role = 'admin';

@@ -20,7 +20,7 @@ npm install -g pnpm@11.25.0
 pnpm install --frozen-lockfile
 ```
 
-انسخ `.env.example` إلى `.env` من مدير الملفات. اترك `APP_ORIGIN=http://localhost:3000` للتشغيل المحلي. البيانات في
+انسخ `.env` إلى `.env` من مدير الملفات. اترك `APP_ORIGIN=http://localhost:3000` للتشغيل المحلي. البيانات في
 `data/`.
 
 **لو ستنقل البيانات الحالية: نفّذ قسم النقل أدناه قبل إنشاء إدارة جديدة.**
@@ -109,7 +109,7 @@ npm run data:import -- backups/migration-export/snapshot.json backups/migration-
 الشيخ أو الإدارة بعد التحقق من الهاتف. استقبال الرسائل الحقيقية لم يُختبر دون بيانات خدمة فعالة.
 
 لا ترفع إلى GitHub: `.env`، كلمات المرور أو رموز الخدمات، `data/`، `backups/`، صور المستخدمين، نسخ قواعد البيانات،
-`node_modules/` أو `.next/`. `.env.example` فقط آمن للنشر بقيمه الفارغة.
+`node_modules/` أو `.next/`. `.env` فقط آمن للنشر بقيمه الفارغة.
 
 ## التحقق
 
