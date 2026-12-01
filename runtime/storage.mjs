@@ -30,11 +30,12 @@ function prepared(sql, args = []) {
 
 export function database() {
     return {
-        prepare: prepared, batch(ops) {
+        prepare: prepared, batch(ops, verify) {
             const db = sqlite();
             db.exec('BEGIN IMMEDIATE');
             try {
                 const results = ops.map(op => op.run());
+                if (verify) verify(results);
                 db.exec('COMMIT');
                 return results;
             } catch (e) {

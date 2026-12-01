@@ -2,12 +2,16 @@ import {validateConfig} from '../runtime/config.mjs';
 import {dataDir} from '../runtime/storage.mjs';
 import './migrate.mjs';
 import {cpSync} from 'node:fs';
+import {join} from 'node:path';
 import {spawn} from 'node:child_process';
 
 validateConfig();
-cpSync('public', '.next/standalone/public', {recursive: true});
-cpSync('.next/static', '.next/standalone/.next/static', {recursive: true});
-const child = spawn(process.execPath, ['.next/standalone/server.js'], {
+const buildDir = process.env.NEXT_DIST_DIR || '.next';
+if (!/^\.next(?:-[a-zA-Z0-9_-]+)?$/.test(buildDir)) throw new Error('Invalid NEXT_DIST_DIR');
+const standaloneDir = join(buildDir, 'standalone');
+cpSync('public', join(standaloneDir, 'public'), {recursive: true});
+cpSync(join(buildDir, 'static'), join(standaloneDir, buildDir, 'static'), {recursive: true});
+const child = spawn(process.execPath, [join(standaloneDir, 'server.js')], {
     stdio: 'inherit',
     env: {
         ...process.env,

@@ -5539,6 +5539,51 @@ body, .main-surface, .portal-directory {
     margin-top: 10px
 }
 
+.lesson-surah-plus {
+    width: 38px;
+    height: 38px;
+    min-width: 38px;
+    border: 1px solid #9fc7b7;
+    border-radius: 50%;
+    background: #fff;
+    color: #176d69;
+    font-size: 24px;
+    line-height: 1;
+    cursor: pointer
+}
+
+.student-profile-actions {
+    margin-inline-start: auto;
+    display: grid;
+    gap: 10px;
+    min-width: 220px
+}
+
+.activation-code-box {
+    display: grid;
+    gap: 8px;
+    padding: 12px;
+    border: 1px solid #d9e5df;
+    border-radius: 12px;
+    background: #f7faf8
+}
+
+.activation-code-box code {
+    direction: ltr;
+    text-align: center;
+    font-size: 1.25rem;
+    letter-spacing: .12em;
+    font-weight: 800;
+    color: #176d69
+}
+
+@media (max-width: 640px) {
+    .student-profile-actions {
+        width: 100%;
+        margin-inline-start: 0
+    }
+}
+
 .portrait-picker {
     padding: 16px;
     border: 1px dashed #98b5a7;
