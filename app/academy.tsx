@@ -3,6 +3,7 @@ import {SiteFooter} from './brand-design';
 import RoleHome from './role-home';
 import TeacherLesson from './teacher-lesson';
 import {learningSummary, planTypes, ratings, revisionTypes} from '@/lib/learning';
+import {searchSurahs, surahByName} from '@/lib/quran';
 import React, {useEffect, useState} from 'react';
 import {
     ArrowRight,
@@ -143,11 +144,13 @@ function Choice({value, onChange, options, placeholder = 'اختر', id}: {
     placeholder?: string,
     id?: string
 }) {
+    const [query, setQuery] = useState('');
+    const matches = options.filter(x => x.value && String(x.label).toLocaleLowerCase('ar-EG').includes(query.toLocaleLowerCase('ar-EG')));
     return <Select dir="rtl" value={String(value || '__none')}
                    onValueChange={v => onChange(v === '__none' ? '' : v)}><SelectTrigger id={id}
                                                                                          className="choice"><SelectValue
-        placeholder={placeholder}/></SelectTrigger><SelectContent><SelectItem
-        value="__none">{placeholder}</SelectItem>{options.filter(x => x.value).map(x => <SelectItem key={x.value}
+        placeholder={placeholder}/></SelectTrigger><SelectContent><div className="px-2 py-1"><input value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => e.stopPropagation()} placeholder="ابحث..." aria-label={`ابحث في ${placeholder}`} /></div><SelectItem
+        value="__none">{placeholder}</SelectItem>{matches.map(x => <SelectItem key={x.value}
                                                                                                     value={String(x.value)}>{x.label}</SelectItem>)}
     </SelectContent></Select>;
 }
@@ -205,7 +208,29 @@ export default function Academy({portal}: { portal?: string }) {
         setDateFrom('');
         setDateTo('');
         setTab(v === 'finance' ? 'subscription' : v === 'staff' ? 'staff_attendance' : v === 'messages' ? 'message' : 'memorization');
+        if (typeof window !== 'undefined') {
+            const target = '#view=' + encodeURIComponent(v);
+            if (window.location.hash !== target) window.history.pushState({academyView: v, internalAcademy: true}, '', target);
+        }
     };
+    const goBack = () => {
+        if (typeof window === 'undefined') return;
+        if (window.location.hash.startsWith('#view=') && window.history.state?.internalAcademy) {
+            window.history.back();
+            return;
+        }
+        go('dashboard');
+    };
+    useEffect(() => {
+        if (typeof window === 'undefined') return;
+        const restore = () => {
+            const match = window.location.hash.match(/^#view=([^&]+)/);
+            setView(match ? decodeURIComponent(match[1]) : 'dashboard');
+        };
+        restore();
+        window.addEventListener('popstate', restore);
+        return () => window.removeEventListener('popstate', restore);
+    }, []);
     useEffect(() => {
         const c = (document as any).modelContext;
         if (!c?.registerTool) return;
@@ -281,6 +306,8 @@ export default function Academy({portal}: { portal?: string }) {
 
     function formFields(type: string): any[] {
         switch (type) {
+            case 'precreate_student':
+                return [field('name', 'اسم الطالب كاملًا', 'text', undefined, true), field('phone', 'رقم الهاتف'), field('birthdate', 'تاريخ الميلاد', 'date'), field('gender', 'النوع', 'select', opt(['ذكر', 'أنثى'])), field('guardian_name', 'اسم ولي الأمر'), field('guardian_phone', 'هاتف ولي الأمر', 'tel'), field('address', 'العنوان'), field('school', 'المدرسة'), field('circle_id', 'الحلقة', 'select', circleOptions.filter((c: any) => circles.find((x: any) => x.id === c.value && x.status === 'active') && (isAdmin || state.assignments.some((a: any) => a.circle_id === c.value && a.user_id === u.id))), true), field('level', 'المستوى'), field('notes', 'ملاحظات', 'textarea'), field('consent', 'موافقة ولي الأمر', 'check')];
             case 'connect_account': {
                 const account = users.find((a: any) => a.id === values.user_id);
                 return [field('user_id', 'الحساب', 'select', users.filter((a: any) => a.role !== 'admin').map((a: any) => ({
@@ -291,7 +318,7 @@ export default function Academy({portal}: { portal?: string }) {
             case 'checkout':
                 return [field('time', 'وقت الانصراف', 'time', undefined, true)];
             case 'student':
-                return [field('name', 'اسم الطالب كاملًا', 'text', undefined, true), field('phone', 'رقم الهاتف', 'tel'), field('birthdate', 'تاريخ الميلاد', 'date'), field('gender', 'النوع', 'select', opt(['ذكر', 'أنثى'])), field('guardian_name', 'اسم ولي الأمر'), field('guardian_phone', 'هاتف ولي الأمر', 'tel'), field('address', 'العنوان'), field('school', 'المدرسة'), field('circle_id', 'الحلقة', 'select', circleOptions), field('level', 'المستوى', 'text', undefined, true), field('enrollment_date', 'تاريخ الالتحاق', 'date'), field('status', 'حالة الطالب', 'select', opt(['active', 'paused', 'archived'])), field('notes', 'ملاحظات', 'textarea'), field('consent', 'موافقة ولي الأمر على نشر الإنجازات والصور', 'check')];
+                return [field('name', 'اسم الطالب كاملًا', 'text', undefined, true), field('phone', 'رقم الهاتف', 'tel'), field('birthdate', 'تاريخ الميلاد', 'date'), field('gender', 'النوع', 'select', opt(['ذكر', 'أنثى'])), field('guardian_name', 'اسم ولي الأمر'), field('guardian_phone', 'هاتف ولي الأمر', 'tel'), field('address', 'العنوان'), field('school', 'المدرسة'), field('circle_id', 'الحلقة', 'select', circleOptions), field('level', 'المستوى'), field('enrollment_date', 'تاريخ الالتحاق', 'date'), field('status', 'حالة الطالب', 'select', opt(['active', 'paused', 'archived'])), field('notes', 'ملاحظات', 'textarea'), field('consent', 'موافقة ولي الأمر على نشر الإنجازات والصور', 'check')];
             case 'circle':
                 return [field('name', 'اسم الحلقة', 'text', undefined, true), field('level', 'المستوى', 'text', undefined, true), field('type', 'نوع الحلقة', 'select', opt(['حضوري', 'أونلاين'])), field('schedule', 'الأيام والمواعيد', 'text', undefined, true), field('duration', 'مدة الحلقة بالدقائق', 'number'), field('capacity', 'الحد الأقصى للطلاب', 'number', undefined, true), field('fee', 'قيمة الاشتراك بالجنيه', 'number'), field('branch', 'الفرع'), field('ramadan_schedule', 'مواعيد رمضان'), field('teachers', 'المشايخ والمساعدون بالحَلقة', 'multi', teacherOptions), field('status', 'الحالة', 'select', opt(['active', 'paused', 'archived']))];
             case 'link':
@@ -318,12 +345,12 @@ export default function Academy({portal}: { portal?: string }) {
                     label: x.name
                 })), true)] : [field('current', 'كلمة المرور الحالية', 'password', undefined, true)]), field('password', 'كلمة المرور الجديدة', 'password', undefined, true), field('confirm', 'تأكيد كلمة المرور', 'password', undefined, true)];
         }
-        let fs: any[] = [];
+        const fs: any[] = [];
         if (['attendance', 'memorization', 'revision', 'assessment', 'plan', 'subscription', 'payment', 'note', 'waitlist'].includes(type)) fs.push(field('student_id', 'الطالب', 'select', studentOptions, true));
         if (!['message', 'content', 'salary_config'].includes(type)) fs.push(field('date', 'التاريخ', 'date', undefined, true));
         if (type === 'attendance') fs.push(field('attendance', 'حالة الحضور', 'select', opt(['حاضر', 'غائب', 'متأخر', 'بعذر']), true), field('check_in', 'وقت الحضور', 'time'), field('check_out', 'وقت الانصراف', 'time'), field('notes', 'ملاحظات', 'textarea'));
-        if (['memorization', 'revision', 'plan'].includes(type)) fs.push(...(type === 'revision' ? [field('revision_type', 'نوع الماضي', 'select', opt(revisionTypes), true)] : []), field('surah', 'اسم السورة', 'text', undefined, true), field('from', 'من آية', 'number', undefined, true), field('to', 'إلى آية', 'number', undefined, true), ...(type === 'plan' ? [field('due', 'موعد التسميع', 'date', undefined, true), field('plan_type', 'نوع المطلوب', 'select', opt(planTypes), true)] : [field('rating', 'التقدير', 'select', opt(ratings), true), ...(type === 'revision' ? [field('percentage', 'النسبة المئوية (اختياري)', 'number')] : [])]), field('notes', 'الملاحظات', 'textarea'));
-        if (type === 'assessment') fs.push(field('from_surah', 'من سورة', 'text', undefined, true), field('to_surah', 'إلى سورة', 'text', undefined, true), field('score', 'نتيجة الاختبار ٪', 'number', undefined, true), field('notes', 'ملاحظات', 'textarea'));
+        if (['memorization', 'revision', 'plan'].includes(type)) fs.push(...(type === 'revision' ? [field('revision_type', 'نوع الماضي', 'select', opt(revisionTypes), true)] : []), field('surah', 'اسم السورة', 'surah', undefined, true), ...(type !== 'revision' ? [field('from', 'من آية', 'number', undefined, true), field('to', 'إلى آية', 'number', undefined, true)] : []), ...(type === 'plan' ? [field('plan_type', 'نوع المطلوب', 'select', opt(planTypes), true)] : [field('rating', 'التقدير', 'select', opt(ratings), true)]), field('notes', 'الملاحظات', 'textarea'));
+        if (type === 'assessment') fs.push(field('from_surah', 'من سورة', 'surah', undefined, true), field('to_surah', 'إلى سورة', 'surah', undefined, true), field('score', 'نتيجة الاختبار ٪', 'number', undefined, true), field('notes', 'ملاحظات', 'textarea'));
         if (type === 'note') fs.push(field('text', 'الملاحظة', 'textarea', undefined, true));
         if (type === 'subscription') fs.push(field('title', 'اسم الاشتراك / الفترة', 'text', undefined, true), field('amount', 'القيمة بالجنيه', 'number', undefined, true), field('due', 'تاريخ الاستحقاق', 'date', undefined, true), field('subscription_type', 'النوع', 'select', opt(['شهري', 'دورة', 'سنوي'])), field('notes', 'ملاحظات'));
         if (type === 'payment') fs.push(field('parent_id', 'الاشتراك', 'select', records.filter((r: any) => r.kind === 'subscription' && r.student_id === values.student_id && paidFor(r.id) < r.amount).map((r: any) => ({
@@ -353,8 +380,12 @@ export default function Academy({portal}: { portal?: string }) {
         setFormError('');
         try {
             const t = modal.type;
-            const direct = ['connect_account', 'checkout', 'student', 'circle', 'link', 'staff_attendance', 'salary', 'password'];
-            if (direct.includes(t)) await call(t, values); else {
+            const direct = ['connect_account', 'checkout', 'student', 'circle', 'link', 'staff_attendance', 'salary', 'password', 'precreate_student', 'issue_activation_code', 'cancel_activation_code'];
+            if (direct.includes(t)) {
+                const r = await call(t, values);
+                if (t === 'precreate_student' && r.code) toast.success(`تم إنشاء ملف الطالب. كود التفعيل: ${r.code}`);
+                if (t === 'issue_activation_code' && r.code) toast.success(`الكود البديل: ${r.code}`);
+            } else {
                 const {student_id, circle_id, user_id, date, amount, parent_id, status, ...data} = values;
                 await call('record', {kind: t, student_id, circle_id, user_id, date, amount, parent_id, status, data});
             }
@@ -622,7 +653,9 @@ export default function Academy({portal}: { portal?: string }) {
                             staff: 'الحضور والمصروفات وكشوف المرتبات.',
                             reports: 'بيانات الدار، جاهزة للمراجعة والطباعة.'
                         } as any)[view] || ''}</p></div>
-                    <div className="heading-actions">{view === 'dashboard' && isAdmin &&
+                    <div className="heading-actions">{view !== 'dashboard' &&
+                        <button className="secondary" type="button" onClick={goBack}><ArrowRight size={17}/> رجوع للصفحة السابقة</button>}
+                        {view === 'dashboard' && isAdmin &&
                         <button className="primary" onClick={() => open('attendance', {attendance: 'حاضر'})}><Plus
                             size={18}/> تسجيل حضور</button>}{view === 'students' && isAdmin &&
                         <button className="primary" onClick={() => open('student', {status: 'active'})}><Plus
@@ -822,9 +855,14 @@ export default function Academy({portal}: { portal?: string }) {
                             الأمر: {profile.details.guardian_name || '—'} · {profile.details.guardian_phone || '—'}</p>
                             <p>تاريخ الالتحاق: {pretty(profile.details.enrollment_date)}</p>
                             <p>{profile.details.notes}</p></div>
-                        {isAdmin && <button className="secondary"
+                        <div className="student-profile-actions">{isAdmin && <button className="secondary"
                                             onClick={() => open('student', {...profile, ...profile.details})}>تعديل
-                            الملف</button>}</section>
+                            الملف</button>}{(isAdmin || isTeacher) && (() => {
+                                const activation = records.find((r: any) => r.kind === 'activation_code' && r.student_id === profile.id && r.status === 'active');
+                                const used = records.find((r: any) => r.kind === 'activation_code' && r.student_id === profile.id && r.status === 'used');
+                                const pending = records.find((r: any) => r.kind === 'activation_code' && r.student_id === profile.id && r.status === 'pending_activation');
+                                return <div className="activation-code-box"><strong>كود التفعيل</strong>{activation ? <><code>{activation.data.code}</code><small>الحالة: لم يُستخدم</small><div className="row-actions"><button className="secondary" onClick={() => open('issue_activation_code', {student_id: profile.id})}>إصدار بديل</button><button className="text-btn danger-text" onClick={() => open('cancel_activation_code', {student_id: profile.id})}>إلغاء الكود</button></div></> : pending ? <><code>{pending.data.code}</code><small>الحالة: قيد مراجعة التفعيل</small><button className="text-btn danger-text" onClick={() => open('cancel_activation_code', {student_id: profile.id})}>إلغاء الكود</button></> : used ? <><small>الحالة: تم تفعيله</small><button className="secondary" onClick={() => open('issue_activation_code', {student_id: profile.id})}>إصدار كود بديل</button></> : <button className="secondary" onClick={() => open('issue_activation_code', {student_id: profile.id})}>إصدار كود</button>}</div>;
+                            })()}</div></section>
                     <section className="panel">
                         <div className="panel-head"><h2>رحلة الطالب</h2><Badge value={profile.status}/></div>
                         <div className="timeline">{records.filter((r: any) => r.student_id === selected).map((r: any) =>
@@ -1037,6 +1075,7 @@ export default function Academy({portal}: { portal?: string }) {
         }}><DialogContent className="academy-dialog" dir="rtl"><DialogHeader><DialogTitle>{({
             connect_account: 'تفعيل الحساب وربط البيانات',
             student: values.id ? 'تعديل ملف الطالب' : 'إضافة طالب جديد',
+            precreate_student: 'إنشاء ملف طالب بكود تفعيل',
             circle: values.id ? 'إدارة الحلقة' : 'إضافة حلقة جديدة',
             checkout: 'تسجيل انصراف الطالب',
             link: 'ربط حساب بملف طالب',
@@ -1115,7 +1154,11 @@ export default function Academy({portal}: { portal?: string }) {
                                                                                           }
                                                                                       }}/>{values.receipt &&
                                     <small>تم رفع الإيصال</small>}</> :
+                                f.type === 'surah' ? <><input type="text" list={`surah-list-${f.name}`} value={values[f.name] ?? ''}
+                                      placeholder="اكتب اسم السورة" required={f.required}
+                                      onChange={e => setValues({...values, [f.name]: e.target.value, ...(f.name === 'surah' ? {from: '', to: ''} : {})})}/><datalist id={`surah-list-${f.name}`}>{searchSurahs(values[f.name] || '').map(s => <option key={s.number} value={s.name}>{s.number}. {s.name} — {s.verses} آية</option>)}</datalist></> :
                                 <input type={f.type} min={f.type === 'number' ? 0 : undefined}
+                                       max={f.type === 'number' && ['from', 'to'].includes(f.name) ? (surahByName(values.surah)?.verses || 286) : undefined}
                                        step={f.type === 'number' ? 'any' : undefined} value={values[f.name] ?? ''}
                                        onChange={e => setValues({...values, [f.name]: e.target.value})}
                                        required={f.required}/>}</label>)}</div>
@@ -1184,11 +1227,11 @@ function Auth({state, refresh, portal}: any) {
         setBusy(true);
         setErr('');
         try {
-            const r = await call(mode, {...v, expected_role: portal});
+            const r = await call(mode, {...v, expected_role: portal, ...(portal ? {role: portal} : {})});
             if (mode === 'register') {
                 setSuccess(r.message + ' — اسم المستخدم: ' + r.username);
                 setMode('login');
-                setV({role: v.role, phone: r.username, password: ''});
+                setV({role: portal || v.role, phone: r.username, password: ''});
                 setSent(false);
                 setCode('');
             } else await refresh();
@@ -1220,7 +1263,7 @@ function Auth({state, refresh, portal}: any) {
                     className="portrait-picker">الصورة الشخصية بخلفية بيضاء
                     <div className="portrait-preview">{v.photo ? <img src={v.photo} alt="معاينة الصورة الشخصية"/> :
                         <UserRound size={32}/>}</div>
-                    <input type="file" required accept="image/jpeg,image/png,image/webp" onChange={async e => {
+                    <input type="file" accept="image/jpeg,image/png,image/webp" onChange={async e => {
                         const f = e.target.files?.[0];
                         setV((x: any) => ({...x, photo: ''}));
                         if (!f) return;
@@ -1249,7 +1292,11 @@ function Auth({state, refresh, portal}: any) {
                     setV({...v, phone: e.target.value, phone_token: ''});
                     setSent(false);
                     setCode('');
-                }}/></label>{mode === 'register' && (otpEnabled ? <div className="phone-verify">{v.phone_token ?
+                }}/></label>{mode === 'register' && v.role === 'student' &&
+                    <label>كود تفعيل الطالب <span className="muted">إن كان الشيخ أنشأ ملفك مسبقًا</span><input
+                        dir="ltr" autoComplete="one-time-code" value={v.activation_code || ''}
+                        onChange={e => setV({...v, activation_code: e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase()})}
+                        placeholder="اكتب الكود"/></label>}{mode === 'register' && (otpEnabled ? <div className="phone-verify">{v.phone_token ?
                         <p className="success-banner">تم تأكيد رقم الهاتف ✓</p> : <><small>أكد رقمك
                             برسالة {channel === 'whatsapp' ? 'واتساب' : 'SMS'}. يمكن استخدام الرقم نفسه لحسابات
                             مختلفة.</small>
@@ -1262,18 +1309,17 @@ function Auth({state, refresh, portal}: any) {
                                         onClick={() => verify(true)}>تأكيد الرقم
                                 </button>
                             </>}</>}</div> :
-                    <small className="inline-note">استخدام رقم واحد لأكثر من حساب سيتاح عند تفعيل تأكيد
-                        الهاتف.</small>)}{mode === 'register' && <>{!portal &&
+                    null)}{mode === 'register' && <>{!portal &&
                     <label>نوع الحساب<Choice value={v.role} onChange={role => setV({...v, role})}
                                              options={['student', 'parent', 'sheikh', 'assistant'].map(r => ({
                                                  value: r,
                                                  label: roleNames[r]
                                              }))}/></label>}{['student', 'parent', 'assistant'].includes(v.role) && <>
-                    <label>الفرع<Choice value={v.branch} onChange={branch => setV({...v, branch, circle_id: ''})}
+                    {!v.activation_code && <label>الفرع<Choice value={v.branch} onChange={branch => setV({...v, branch, circle_id: ''})}
                                         options={Array.from(new Set(options.map(c => c.branch))).map(b => ({
                                             value: b,
                                             label: b
-                                        }))} placeholder="اختر الفرع"/></label><label>الحلقة<Choice value={v.circle_id}
+                                        }))} placeholder="اختر الفرع"/></label>} {!v.activation_code && <label>الحلقة<Choice value={v.circle_id}
                                                                                                     onChange={circle_id => setV({
                                                                                                         ...v,
                                                                                                         circle_id
@@ -1282,7 +1328,7 @@ function Auth({state, refresh, portal}: any) {
                                                                                                         value: c.id,
                                                                                                         label: c.name
                                                                                                     }))}
-                                                                                                    placeholder="اختر الحلقة"/></label>{optionsError ?
+                                                                                                    placeholder="اختر الحلقة"/></label>}{optionsError ?
                     <p role="alert">{optionsError}
                         <button type="button" onClick={loadOptions}>إعادة المحاولة</button>
                     </p> : !options.length ? <p>لا توجد حلقات متاحة للتسجيل حاليًا؛ تواصل مع
@@ -1291,7 +1337,7 @@ function Auth({state, refresh, portal}: any) {
                     <label>اسم الابن كاملًا<input required value={v.child_name || ''} onChange={e => setV({
                         ...v,
                         child_name: e.target.value
-                    })}/></label>}</>}<label>ملاحظات تساعد على مطابقة الحساب (اختياري)<input
+                    })}/></label>}</>}<label>ملاحظات تساعد على مطابقة الحساب<input
                     value={v.verification || ''}
                     onChange={e => setV({...v, verification: e.target.value})}/></label>{v.role === 'student' && <>
                     <label>تاريخ الميلاد<input type="date" value={v.birthdate || ''}
@@ -1310,7 +1356,7 @@ function Auth({state, refresh, portal}: any) {
                         confirm: e.target.value
                     })}/></label>}{err && <p className="form-error" role="alert">{err}</p>}
                     <button className="primary"
-                            disabled={busy || mode === 'register' && (!v.photo || otpEnabled && !v.phone_token) || mode === 'setup' && !state.canSetup || mode === 'register' && ['student', 'parent', 'assistant'].includes(v.role) && (!v.circle_id || !v.branch || !!optionsError)}>{busy ?
+                            disabled={busy || mode === 'register' && otpEnabled && !v.phone_token || mode === 'setup' && !state.canSetup || mode === 'register' && ['student', 'parent', 'assistant'].includes(v.role) && !v.activation_code && (!v.circle_id || !v.branch || !!optionsError)}>{busy ?
                         <LoaderCircle size={17}
                                       className="animate-spin"/> : null}{mode === 'setup' ? 'إنشاء حساب الإدارة' : mode === 'register' ? 'إرسال طلب التسجيل' : 'تسجيل الدخول'}<ArrowUpLeft
                         size={18}/></button>

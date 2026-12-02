@@ -1,13 +1,80 @@
 import {clientIp, cookieSecurity, requestOrigin} from '@/runtime/config.mjs';
 import {checkPhoneCode, normalizePhone, otpChannel, otpConfigured, sendPhoneCode} from '@/lib/phone-verification';
 import {planTypes, ratings, revisionTypes} from '@/lib/learning';
+import {surahByName} from '@/lib/quran';
 import {all, auditStmt, bucket, database, now, one, parse, recordStmt, statement, uid} from '@/db/store';
 
 export const runtime = 'nodejs';
 
 export const dynamic = 'force-dynamic';
 const roles = ['admin', 'sheikh', 'assistant', 'student', 'parent'];
-const isStaff = (u: any) => ['sheikh', 'assistant'].includes(u.role);
+type UserRow = {
+    id: string;
+    name: string;
+    phone: string;
+    password: string;
+    role: string;
+    status: string;
+    platform_id: string | null;
+    details: string;
+    created: string;
+};
+type StudentRow = {
+    id: string;
+    name: string;
+    phone: string | null;
+    circle_id: string | null;
+    level: string;
+    status: string;
+    details: string;
+    created: string;
+};
+type CircleRow = {
+    id: string;
+    name: string;
+    level: string;
+    type: string;
+    schedule: string;
+    capacity: number;
+    status: string;
+    details: string;
+    created: string;
+};
+type RecordRow = {
+    id: string;
+    kind: string;
+    student_id: string | null;
+    circle_id: string | null;
+    user_id: string | null;
+    actor_id: string;
+    parent_id: string | null;
+    date: string;
+    status: string;
+    amount: number;
+    data: string;
+    created: string;
+};
+type ParsedRecord = Omit<RecordRow, 'data'> & {data: Record<string, unknown>};
+type InputData = Record<string, unknown>;
+type Statement = ReturnType<typeof statement>;
+type LessonItem = {
+    kind: string;
+    key?: string;
+    sourcePlanId?: string;
+    data: Record<string, unknown>;
+    status: string;
+};
+type SalaryLine = {
+    attendance_id: string;
+    circle_id: string | null;
+    circle_name: string;
+    date: string;
+    sessions: number;
+    rate: number;
+    amount: number;
+};
+type BackupSnapshot = {version?: number; created?: string; [key: string]: unknown};
+const isStaff = (u: UserRow) => ['sheikh', 'assistant'].includes(u.role);
 
 class AppError extends Error {
     constructor(message: string, public status = 400) {
@@ -15,18 +82,59 @@ class AppError extends Error {
     }
 }
 
-const need = (ok: any, msg = 'البيانات غير صحيحة', status = 400) => {
+function need(ok: unknown, msg = 'البيانات غير صحيحة', status = 400): asserts ok {
     if (!ok) throw new AppError(msg, status);
-};
-const str = (v: any, max = 3000) => String(v ?? '').trim().slice(0, max);
-const pick = (v: any, values: string[]) => {
-    need(values.includes(v));
+}
+type BatchOutcome = {changes: number | bigint};
+const str = (v: unknown, max = 3000) => String(v ?? '').trim().slice(0, max);
+const inputObject = (v: unknown): InputData => v && typeof v === 'object' && !Array.isArray(v)
+    ? v as InputData
+    : {};
+const pick = (v: unknown, values: string[]): string => {
+    need(typeof v === 'string' && values.includes(v));
     return v;
 };
 const enc = new TextEncoder();
+const toOrigin = (v: string | null) => {
+    if (!v) return null;
+    try {
+        return new URL(v).origin;
+    } catch {
+        return null;
+    }
+};
+
+const firstHeaderValue = (v: string | null) => v?.split(',')[0]?.trim() || '';
+
+function allowedOrigin(req: Request) {
+    const allowed = new Set<string>([requestOrigin(), toOrigin(req.url)].filter(Boolean) as string[]);
+    const host = firstHeaderValue(req.headers.get('x-forwarded-host')) || firstHeaderValue(req.headers.get('host'));
+    const proto = firstHeaderValue(req.headers.get('x-forwarded-proto')) || (toOrigin(req.url)?.split(':')[0] || 'http');
+    if (host) {
+        allowed.add(`${proto}://${host}`);
+        allowed.add(`https://${host}`);
+        allowed.add(`http://${host}`);
+    }
+    const origin = toOrigin(req.headers.get('origin'));
+    if (origin) return allowed.has(origin);
+    const refererOrigin = toOrigin(req.headers.get('referer'));
+    return !!refererOrigin && allowed.has(refererOrigin);
+}
 
 async function digest(s: string) {
     return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s)))).map(x => x.toString(16).padStart(2, '0')).join('');
+}
+
+async function activationCode() {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    for (let attempt = 0; attempt < 20; attempt++) {
+        const bytes = crypto.getRandomValues(new Uint8Array(10));
+        const code = Array.from(bytes, b => alphabet[b % alphabet.length]).join('');
+        const codeHash = await digest(code);
+        const duplicate = await one("SELECT id FROM records WHERE kind='activation_code' AND json_extract(data,'$.code_hash')=?", codeHash);
+        if (!duplicate) return {code, codeHash};
+    }
+    throw new AppError('تعذر إصدار كود فريد؛ حاول مرة أخرى', 500);
 }
 
 async function hash(password: string, salt = uid()) {
@@ -40,53 +148,59 @@ async function hash(password: string, salt = uid()) {
     return salt + ':' + Array.from(new Uint8Array(bits)).map(x => x.toString(16).padStart(2, '0')).join('');
 }
 
-function safe(u: any) {
+function safe(u: UserRow | null | undefined) {
     if (!u) return null;
-    const {password, platform_id, ...rest} = u;
+    const rest = Object.fromEntries(Object.entries(u).filter(([key]) => key !== 'password' && key !== 'platform_id'));
     return parse(rest);
 }
 
-async function actor(req: Request, required = true) {
+async function actor(req: Request): Promise<UserRow>;
+async function actor(req: Request, required: true): Promise<UserRow>;
+async function actor(req: Request, required: false): Promise<UserRow | null>;
+async function actor(req: Request, required = true): Promise<UserRow | null> {
     const token = req.headers.get('cookie')?.match(/(?:^|;\s*)dar_session=([^;]+)/)?.[1];
-    const u = token ? await one('SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.id=? AND s.expires>?', await digest(token), Date.now()) : null;
-    if (required) need(u && u.status === 'active', 'سجل الدخول بحساب نشط أولًا', 401);
+    const u = token ? await one('SELECT u.* FROM users u JOIN sessions s ON s.user_id=u.id WHERE s.id=? AND s.expires>?', await digest(token), Date.now()) as UserRow | null : null;
+    if (required) {
+        need(u && u.status === 'active', 'سجل الدخول بحساب نشط أولًا', 401);
+        return u;
+    }
     return u?.status === 'active' ? u : null;
 }
 
-async function accessible(u: any) {
+async function accessible(u: UserRow): Promise<StudentRow[]> {
     if (u.role === 'admin') return all("SELECT * FROM students");
     if (isStaff(u)) return all("SELECT s.* FROM students s JOIN assignments a ON a.circle_id=s.circle_id WHERE a.user_id=? AND s.status!='archived'", u.id);
     return all("SELECT s.* FROM students s JOIN links l ON l.student_id=s.id WHERE l.user_id=? AND s.status!='archived'", u.id);
 }
 
-async function studentAccess(u: any, id: any) {
-    const s = await one('SELECT * FROM students WHERE id=?', id);
+async function studentAccess(u: UserRow, id: unknown): Promise<StudentRow> {
+    const s = await one('SELECT * FROM students WHERE id=?', id) as StudentRow | null;
     need(s, 'الطالب غير موجود', 404);
     need(u.role === 'admin' || (await accessible(u)).some(x => x.id === id), 'غير مسموح بالوصول لهذا الطالب', 403);
     return s;
 }
 
-const admin = (u: any) => need(u.role === 'admin', 'هذه العملية للإدارة فقط', 403);
+const admin = (u: UserRow) => need(u.role === 'admin', 'هذه العملية للإدارة فقط', 403);
 
-async function circleAccess(u: any, id: string) {
+async function circleAccess(u: UserRow, id: string) {
     need(await one('SELECT id FROM circles WHERE id=?', id), 'الحلقة غير موجودة');
     need(u.role === 'admin' || await one('SELECT id FROM assignments WHERE circle_id=? AND user_id=?', id, u.id), 'هذه الحلقة ليست ضمن حلقاتك', 403);
 }
 
-const money = (v: any) => {
+const money = (v: unknown) => {
     const n = Number(v);
     need(Number.isFinite(n) && n >= 0 && n <= 100000000, 'المبلغ غير صحيح');
     return Math.round(n * 100);
 };
-const date = (v: any) => {
+const date = (v: unknown) => {
     const s = str(v, 10);
     need(/^\d{4}-\d{2}-\d{2}$/.test(s) && !isNaN(Date.parse(s)), 'حدد تاريخًا صحيحًا');
     return s;
 };
 
-function learningData(kind: string, v: any, day: string) {
-    const value: any = {notes: str(v.notes, 1000)};
-    const percentage = (input: any, required = false) => {
+function learningData(kind: string, v: InputData) {
+    const value: Record<string, unknown> = {notes: str(v.notes, 1000)};
+    const percentage = (input: unknown, required = false) => {
         need(!required || (input !== '' && input !== undefined && input !== null), 'اكتب النسبة المئوية');
         if (input === '' || input === undefined || input === null) return undefined;
         const n = Number(input);
@@ -94,26 +208,39 @@ function learningData(kind: string, v: any, day: string) {
         return n;
     };
     if (kind === 'assessment') {
-        value.from_surah = str(v.from_surah, 120);
-        value.to_surah = str(v.to_surah, 120);
-        need(value.from_surah && value.to_surah, 'حدد بداية الاختبار ونهايته');
+        const fromSurah = surahByName(v.from_surah), toSurah = surahByName(v.to_surah);
+        need(fromSurah && toSurah && fromSurah.number <= toSurah.number, 'حدد سورتي الاختبار بالترتيب الصحيح');
+        value.from_surah = fromSurah!.name;
+        value.to_surah = toSurah!.name;
         value.title = 'اختبار من ' + value.from_surah + ' إلى ' + value.to_surah;
         value.score = percentage(v.score, true);
         return value;
     }
-    const from = Number(v.from), to = Number(v.to);
-    need(str(v.surah) && Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && to <= 286, 'راجع السورة والآيات');
-    Object.assign(value, {surah: str(v.surah, 120), from, to});
+    const surah = surahByName(v.surah);
+    need(surah, 'اختر اسم سورة صحيحًا');
+    Object.assign(value, {surah: surah!.name});
     if (kind === 'plan') {
-        value.plan_type = pick(v.plan_type, planTypes);
-        value.due = date(v.due);
-        need(value.due >= day, 'موعد المطلوب لا يسبق الحلقة');
+        const planType = pick(v.plan_type || 'جديد', planTypes);
+        value.plan_type = planType;
+        if (!revisionTypes.includes(planType)) {
+            const from = Number(v.from), to = Number(v.to);
+            need(Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && to <= surah!.verses, 'راجع السورة والآيات');
+            value.from = from;
+            value.to = to;
+        }
+    } else if (kind === 'memorization') {
+        const from = Number(v.from), to = Number(v.to);
+        need(Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && to <= surah!.verses, 'راجع السورة والآيات');
+        value.from = from;
+        value.to = to;
+        value.rating = pick(v.rating, ratings);
     } else {
         value.rating = pick(v.rating, ratings);
         if (kind === 'revision') {
             value.revision_type = pick(v.revision_type, revisionTypes);
-            const p = percentage(v.percentage);
-            if (p !== undefined) value.percentage = p;
+            // Keep historic API imports valid; the retired value is no longer rendered in any UI.
+            const legacyPercentage = percentage(v.percentage);
+            if (legacyPercentage !== undefined) value.percentage = legacyPercentage;
         }
     }
     return value;
@@ -129,7 +256,7 @@ async function notifyStudent(actorId: string, sid: string, text: string) {
     }));
 }
 
-async function loginResponse(u: any) {
+async function loginResponse(u: UserRow) {
     const token = uid() + uid();
     await database().batch([statement('INSERT INTO sessions VALUES(?,?,?)', await digest(token), u.id, Date.now() + 7 * 86400000)]);
     return Response.json({
@@ -146,11 +273,11 @@ async function loginResponse(u: any) {
 async function throttle(key: string, limit: number, windowMs: number) {
     const id = await digest('limit:' + key);
     const n = Date.now();
-    const row = await statement('INSERT INTO attempts VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET count=CASE WHEN expires<? THEN 1 ELSE count+1 END,expires=CASE WHEN expires<? THEN excluded.expires ELSE expires END RETURNING count', id, n + windowMs, n, n).first() as any;
-    need(row.count <= limit, 'محاولات كثيرة؛ انتظر قليلًا قبل إعادة المحاولة', 429);
+    const row = await statement('INSERT INTO attempts VALUES(?,1,?) ON CONFLICT(id) DO UPDATE SET count=CASE WHEN expires<? THEN 1 ELSE count+1 END,expires=CASE WHEN expires<? THEN excluded.expires ELSE expires END RETURNING count', id, n + windowMs, n, n).first() as {count: number} | null;
+    need(row && row.count <= limit, 'محاولات كثيرة؛ انتظر قليلًا قبل إعادة المحاولة', 429);
 }
 
-function portrait(input: any) {
+function portrait(input: unknown) {
     need(typeof input === 'string' && input.length < 2900000, 'ارفع صورة شخصية بحد أقصى 2 ميجابايت');
     const match = input.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/);
     need(match, 'الصورة غير صالحة');
@@ -238,22 +365,22 @@ async function get(req: Request) {
     if (action === 'backup') {
         admin(u);
         const tables = ['users', 'circles', 'assignments', 'students', 'links', 'records', 'audit', 'files', 'settings'];
-        const data: any = {version: 1, created: now()};
+        const data: Record<string, unknown> = {version: 1, created: now()};
         for (const t of tables) data[t] = await all(`SELECT * FROM ${t}`);
         await database().batch([auditStmt(u.id, 'backup', 'system', null, {created: data.created})]);
         return data;
     }
     const ss = (await accessible(u)).map(parse);
     const cs = u.role === 'admin' ? await all("SELECT * FROM circles WHERE status!='archived'") : isStaff(u) ? await all('SELECT c.* FROM circles c JOIN assignments a ON a.circle_id=c.id WHERE a.user_id=?', u.id) : await all('SELECT DISTINCT c.* FROM circles c JOIN students s ON s.circle_id=c.id JOIN links l ON l.student_id=s.id WHERE l.user_id=?', u.id);
-    let rec: any[];
+    let rec: RecordRow[];
     if (u.role === 'admin') rec = await all('SELECT * FROM records ORDER BY created DESC');
     else {
         const ids = ss.map(s => s.id);
         const placeholders = ids.map(() => '?').join(',') || 'NULL';
-        rec = await all(`SELECT * FROM records WHERE (student_id IN (${placeholders}) AND kind IN ('attendance','memorization','revision','assessment','plan','subscription','payment','note','transfer','task','waitlist')) OR (user_id=? AND kind IN ('notification','expense','staff_attendance','salary','salary_config')) OR (kind='message' AND (user_id=? OR actor_id=? OR (user_id IS NULL AND (circle_id IS NULL OR circle_id IN (SELECT circle_id FROM assignments WHERE user_id=?))) OR (user_id IS NULL AND circle_id IN (SELECT s.circle_id FROM students s JOIN links l ON l.student_id=s.id WHERE l.user_id=?)))) ORDER BY created DESC`, ...ids, u.id, u.id, u.id, u.id, u.id);
+        rec = await all(`SELECT * FROM records WHERE (student_id IN (${placeholders}) AND kind IN ('attendance','memorization','revision','assessment','plan','subscription','payment','note','transfer','task','waitlist','activation_code')) OR (user_id=? AND kind IN ('notification','expense','staff_attendance','salary','salary_config')) OR (actor_id=? AND kind='activation_code') OR (kind='message' AND (user_id=? OR actor_id=? OR (user_id IS NULL AND (circle_id IS NULL OR circle_id IN (SELECT circle_id FROM assignments WHERE user_id=?))) OR (user_id IS NULL AND circle_id IN (SELECT s.circle_id FROM students s JOIN links l ON l.student_id=s.id WHERE l.user_id=?)))) ORDER BY created DESC`, ...ids, u.id, u.id, u.id, u.id, u.id, u.id);
     }
     const general = JSON.parse((await one("SELECT value FROM settings WHERE id='general'"))?.value || '{}');
-    const restrictions: any[] = [];
+    const restrictions: {student_id: string | null; amount: number; restricted: boolean}[] = [];
     if (['student', 'parent'].includes(u.role)) {
         for (const r of rec.filter(x => x.kind === 'subscription' && x.status !== 'void')) {
             const paid = rec.filter(x => x.kind === 'payment' && x.parent_id === r.id && x.status !== 'void').reduce((n, x) => n + x.amount, 0);
@@ -278,13 +405,18 @@ async function get(req: Request) {
         details: {}
     }))];
     const requests = ['admin', 'sheikh'].includes(u.role) ? (await all(`SELECT r.*,t.name,t.phone,t.role,t.status account_status,json_extract(t.details,'$.photo_id') photo_id FROM records r JOIN users t ON t.id=r.user_id WHERE r.kind='registration' ${u.role === 'admin' ? '' : "AND t.role IN ('student','parent') AND r.circle_id IN (SELECT circle_id FROM assignments WHERE user_id=?)"} ORDER BY r.created DESC`, ...(u.role === 'admin' ? [] : [u.id]))).map(parse) : [];
+    const safeRecords = rec.map(parse).map((r: ParsedRecord) => {
+        if (r.kind !== 'activation_code' || ['admin', 'sheikh', 'assistant'].includes(u.role)) return r;
+        const safeData = Object.fromEntries(Object.entries(r.data).filter(([key]) => key !== 'code' && key !== 'code_hash'));
+        return {...r, data: safeData};
+    });
     return {
         requests,
         restrictions,
         user: safe(u),
         students: ss,
         circles: cs.map(parse),
-        records: rec.map(parse),
+        records: safeRecords,
         users: directory,
         assignments: relevantAssignments,
         links: u.role === 'admin' ? await all('SELECT * FROM links') : await all('SELECT * FROM links WHERE user_id=?', u.id),
@@ -294,7 +426,7 @@ async function get(req: Request) {
 }
 
 async function post(req: Request) {
-    need(req.headers.get('origin') === requestOrigin(), 'طلب غير مسموح', 403);
+    need(allowedOrigin(req), 'طلب غير مسموح', 403);
     need(Number(req.headers.get('content-length') || 0) < 9000000, 'الملف كبير جدًا');
     const contentType = req.headers.get('content-type') || '';
     if (contentType.includes('multipart/form-data')) {
@@ -307,9 +439,9 @@ async function post(req: Request) {
         await database().batch([statement('INSERT INTO files VALUES(?,?,?,?,?)', id, u.id, str(f.name, 150), f.type, now())]);
         return {id};
     }
-    const b: any = await req.json();
-    const action = b.action;
-    const d = b.data || {};
+    const b = await req.json() as {action?: string; data?: InputData};
+    const action = str(b.action);
+    const d: InputData = b.data || {};
     need(action !== 'setup', 'إنشاء الإدارة يتم من لوحة أوامر السيرفر فقط', 403);
     if (['phone_send', 'phone_check'].includes(action)) {
         need(otpConfigured(), 'خدمة تأكيد الهاتف لم تُفعّل بعد؛ تواصل مع الإدارة', 503);
@@ -368,12 +500,28 @@ async function post(req: Request) {
         }
         need(str(d.name).length >= 3, 'اكتب الاسم كاملًا');
         need(d.password === d.confirm, 'كلمتا المرور غير متطابقتين');
-        let role = pick(d.role, ['student', 'parent', 'sheikh', 'assistant']);
+        const expectedRole = d.expected_role ? pick(d.expected_role, roles) : null;
+        let role = expectedRole === 'admin' ? 'admin' : pick(d.role, ['student', 'parent', 'sheikh', 'assistant']);
         if (action === 'setup') {
             need(!await one("SELECT id FROM users WHERE role='admin'"), 'تم إعداد الإدارة بالفعل', 403);
             role = 'admin';
         }
-        let registrationCircle: any = null;
+        let activationPupil: StudentRow | null = null;
+        let activationRecord: RecordRow | null = null;
+        if (action === 'register' && role === 'student' && str(d.activation_code).length) {
+            const code = str(d.activation_code, 20).replace(/\s|-|_/g, '').toUpperCase();
+            activationRecord = await one("SELECT * FROM records WHERE kind='activation_code' AND status='active' AND json_extract(data,'$.code_hash')=?", await digest(code));
+            need(activationRecord, 'كود التفعيل غير صالح أو تم استخدامه أو إلغاؤه', 409);
+            activationPupil = await one("SELECT * FROM students WHERE id=? AND status='active'", activationRecord.student_id);
+            need(activationPupil, 'ملف الطالب المرتبط بالكود غير متاح');
+            need(!await one('SELECT id FROM links WHERE student_id=?', activationPupil.id), 'ملف الطالب المرتبط بهذا الكود مربوط بالفعل بحساب دخول', 409);
+            d.circle_id = activationPupil.circle_id;
+            need(d.circle_id, 'ملف الطالب غير مرتبط بحلقة');
+            const activationCircle = await one("SELECT * FROM circles WHERE id=? AND status='active'", d.circle_id);
+            need(activationCircle, 'حلقة الطالب غير متاحة');
+            d.branch = str(JSON.parse(activationCircle.details).branch) || 'الفرع الرئيسي';
+        }
+        let registrationCircle: CircleRow | null = null;
         if (action === 'register' && ['student', 'parent', 'assistant'].includes(role)) {
             registrationCircle = await one("SELECT * FROM circles WHERE id=? AND status='active'", str(d.circle_id));
             need(registrationCircle, 'اختر فرعًا وحلقة نشطة');
@@ -383,14 +531,19 @@ async function post(req: Request) {
         const username = str(d.username, 32).toLowerCase();
         if (action === 'register') {
             need(/^[a-z][a-z0-9_.-]{3,31}$/.test(username), 'اسم المستخدم: 4 إلى 32 حرفًا إنجليزيًا أو رقمًا، ويبدأ بحرف');
-            need(!await one("SELECT id FROM users WHERE lower(json_extract(details,'$.username'))=?", username), 'اسم المستخدم مستخدم بالفعل');
+            need(!await one("SELECT id FROM users WHERE lower(json_extract(details,'$.username'))=?", username),
+                activationPupil
+                    ? 'اسم المستخدم مرتبط بحساب دخول موجود. اختر اسم مستخدم آخر أو سجّل الدخول للحساب الموجود؛ لم يتم ربط ملف الطالب.'
+                    : 'اسم المستخدم مستخدم بالفعل', 409);
         }
         const proof = action === 'register' && d.phone_token ? await one('SELECT * FROM phone_tokens WHERE id=? AND phone=? AND expires>?', await digest(str(d.phone_token, 100)), phone, Date.now()) : null;
         if (action === 'register' && otpConfigured()) need(proof, 'أكد رقم الهاتف بالكود أولًا');
         const shared = await one('SELECT COUNT(*) n FROM users WHERE phone=?', phone);
         need(shared.n < 10, 'وصل الرقم للحد الأقصى للحسابات');
-        if (shared.n) need(proof, 'تسجيل أكثر من حساب بنفس الرقم يحتاج تفعيل خدمة تأكيد الهاتف', 409);
-        const photo = action === 'register' ? portrait(d.photo) : null;
+        if (shared.n) need(proof, activationPupil
+            ? 'رقم الهاتف مرتبط بحساب دخول موجود. استخدم رقمًا آخر أو أكّد ملكية الرقم؛ كود الطالب لا يتجاوز هذا الشرط.'
+            : 'تسجيل أكثر من حساب بنفس الرقم يحتاج تفعيل خدمة تأكيد الهاتف', 409);
+        const photo = action === 'register' && d.photo ? portrait(d.photo) : null;
         const photoId = photo ? uid() : null;
         const id = action === 'setup' ? 'academy-owner' : proof?.account_id || uid();
         const u = {
@@ -409,18 +562,27 @@ async function post(req: Request) {
                 birthdate: str(d.birthdate),
                 guardian_name: str(d.guardian_name),
                 guardian_phone: str(d.guardian_phone),
-                address: str(d.address)
+                address: str(d.address),
+                ...(activationPupil ? {activation_student_id: activationPupil.id, activation_code_hash: await digest(str(d.activation_code, 20).replace(/\s|-|_/g, '').toUpperCase())} : {})
             }),
             created: now()
         };
-        const ops = [statement('INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?)', ...Object.values(u)), auditStmt(id, 'register', id, null, {
+        const activationCodeHash = activationPupil ? await digest(str(d.activation_code, 20).replace(/\s|-|_/g, '').toUpperCase()) : null;
+        const ops = [activationPupil && activationCodeHash
+            ? statement("INSERT INTO users SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM records WHERE kind='activation_code' AND status='active' AND json_extract(data,'$.code_hash')=? AND student_id=? )", ...Object.values(u), activationCodeHash, activationPupil.id)
+            : statement('INSERT INTO users VALUES(?,?,?,?,?,?,?,?,?)', ...Object.values(u)), auditStmt(id, 'register', id, null, {
             name: u.name,
             role,
             status: u.status
         })];
         if (photo) ops.push(statement('INSERT INTO files VALUES(?,?,?,?,?)', photoId, id, 'صورة شخصية', photo.type, now()));
         if (proof) ops.push(statement('DELETE FROM phone_tokens WHERE id=?', proof.id));
-        let assigned: any[] = [];
+        let activationStateOpIndex: number | null = null;
+        if (activationPupil && activationRecord) {
+            activationStateOpIndex = ops.length;
+            ops.push(statement("UPDATE records SET status='pending_activation',data=json_set(data,'$.pending_user_id',?, '$.pending_at',?) WHERE id=? AND status='active'", id, now(), activationRecord.id));
+        }
+        let assigned: {id: string}[] = [];
         if (registrationCircle) {
             assigned = role === 'assistant' ? [] : await all("SELECT u.id FROM users u JOIN assignments a ON a.user_id=u.id WHERE a.circle_id=? AND u.status='active' AND u.role='sheikh'", registrationCircle.id);
             ops.push(recordStmt(id, 'registration', {
@@ -430,7 +592,8 @@ async function post(req: Request) {
                 data: {
                     branch: str(d.branch),
                     child_name: role === 'parent' ? str(d.child_name, 120) : u.name,
-                    verification: str(d.verification)
+                    verification: str(d.verification),
+                    ...(activationPupil ? {activation_student_id: activationPupil.id} : {})
                 }
             }));
             const reviewers = assigned.length ? assigned : await all("SELECT id FROM users WHERE role='admin' AND status='active'");
@@ -442,7 +605,15 @@ async function post(req: Request) {
         }
         if (photo) await bucket().put(photoId!, photo.bytes, {httpMetadata: {contentType: photo.type}});
         try {
-            await database().batch(ops);
+            await database().batch(ops, (results: BatchOutcome[]) => {
+                if (activationPupil && (
+                    !results[0] || results[0].changes !== 1 ||
+                    activationStateOpIndex === null || !results[activationStateOpIndex] ||
+                    results[activationStateOpIndex].changes !== 1
+                )) {
+                    throw new AppError('كود التفعيل غير صالح أو تم استخدامه أو إلغاؤه؛ لم يتم إنشاء الحساب', 409);
+                }
+            });
         } catch (e) {
             if (photo) await bucket().delete(photoId!);
             throw e;
@@ -470,17 +641,17 @@ async function post(req: Request) {
     }
     if (action === 'password') {
         need(str(d.password).length >= 8 && d.password === d.confirm, 'راجع كلمة المرور وتأكيدها');
-        const id = d.user_id || u.id;
+        const id = str(d.user_id) || u.id;
         if (id !== u.id) admin(u); else need(await hash(str(d.current), u.password.split(':')[0]) === u.password, 'كلمة المرور الحالية غير صحيحة');
-        await database().batch([statement('UPDATE users SET password=? WHERE id=?', await hash(d.password), id), statement('DELETE FROM sessions WHERE user_id=?', id), auditStmt(u.id, 'password_reset', id, null, {reset: true})]);
+        await database().batch([statement('UPDATE users SET password=? WHERE id=?', await hash(str(d.password)), id), statement('DELETE FROM sessions WHERE user_id=?', id), auditStmt(u.id, 'password_reset', id, null, {reset: true})]);
         return {ok: true};
     }
     if (action === 'connect_account') {
         admin(u);
         const target = await one('SELECT * FROM users WHERE id=?', d.user_id);
         need(target && target.role !== 'admin', 'اختر حساب شيخ أو طالب أو ولي أمر');
-        const ops: any[] = [];
-        let scope: any = {};
+        const ops: Statement[] = [];
+        let scope: Record<string, unknown> = {};
         if (isStaff(target)) {
             const ids = Array.isArray(d.circle_ids) ? [...new Set(d.circle_ids)] : [];
             need(ids.length > 0 && ids.length <= 100, 'حدد حلقة واحدة على الأقل');
@@ -489,10 +660,9 @@ async function post(req: Request) {
             scope = {before: old.map(x => x.circle_id), circle_ids: ids};
             ops.push(statement('DELETE FROM assignments WHERE user_id=?', target.id), ...ids.map(id => statement('INSERT INTO assignments VALUES(?,?,?)', uid(), id, target.id)));
         } else {
-            let ids: any[] = [];
+            let ids: string[] = [];
             if (target.role === 'student' && d.new_profile) {
                 need(!await one('SELECT id FROM links WHERE user_id=?', target.id), 'الحساب مرتبط بملف بالفعل؛ اختر الملف الموجود');
-                need(str(d.level), 'حدد مستوى الطالب');
                 const c = await one("SELECT * FROM circles WHERE id=? AND status='active'", d.circle_id);
                 need(c, 'حدد حلقة نشطة');
                 const count = await one("SELECT COUNT(*) n FROM students WHERE circle_id=? AND status='active'", c.id);
@@ -514,7 +684,7 @@ async function post(req: Request) {
                 }));
                 ids = [sid];
             } else {
-                ids = target.role === 'student' ? [d.student_id] : Array.isArray(d.student_ids) ? [...new Set(d.student_ids)] : [];
+                ids = target.role === 'student' ? [str(d.student_id)] : Array.isArray(d.student_ids) ? [...new Set(d.student_ids.map(id => str(id)))] : [];
                 need(ids.length > 0 && ids.length <= 100 && ids.every(Boolean), 'حدد ملف الطالب أو ملفات الأبناء');
                 for (const id of ids) await studentAccess(u, id);
             }
@@ -544,8 +714,11 @@ async function post(req: Request) {
         if (target.role === 'assistant') admin(u);
         const decision = pick(d.decision, ['approved', 'rejected']);
         const detail = JSON.parse(r.data);
-        const ops: any[] = [];
+        const ops: Statement[] = [];
         let sid: string | null = null;
+        let activationConsumeOpIndex: number | null = null;
+        let activationReleaseOpIndex: number | null = null;
+        let linkOpIndex: number | null = null;
         if (decision === 'approved') {
             const c = await one("SELECT * FROM circles WHERE id=? AND status='active'", r.circle_id);
             need(c, 'الحلقة غير نشطة');
@@ -553,7 +726,18 @@ async function post(req: Request) {
             if (target.role === 'assistant') {
                 ops.push(statement('INSERT INTO assignments VALUES(?,?,?)', uid(), r.circle_id, target.id));
             } else {
-                if (d.new_profile) {
+                const targetDetail = JSON.parse(target.details);
+                if (target.role === 'student' && targetDetail.activation_student_id) {
+                    const st = await one("SELECT * FROM students WHERE id=? AND circle_id=? AND status='active'", targetDetail.activation_student_id, r.circle_id);
+                    need(st, 'ملف التفعيل غير متاح في هذه الحلقة');
+                    need(!await one('SELECT id FROM links WHERE student_id=?', st.id), 'ملف الطالب مرتبط بحساب آخر', 409);
+                    need(!await one('SELECT id FROM links WHERE user_id=?', target.id), 'الحساب مرتبط بالفعل؛ راجع الإدارة', 409);
+                    const activationCode = await one("SELECT * FROM records WHERE kind='activation_code' AND status='pending_activation' AND student_id=? AND json_extract(data,'$.pending_user_id')=?", st.id, target.id);
+                    need(activationCode, 'كود التفعيل غير مرتبط بطلب التسجيل الحالي', 409);
+                    sid = st.id;
+                    activationConsumeOpIndex = ops.length;
+                    ops.push(statement("UPDATE records SET status='used',data=json_set(data,'$.used_by',?, '$.used_at',?) WHERE id=? AND status='pending_activation'", target.id, now(), activationCode.id));
+                } else if (d.new_profile) {
                     need(target.role === 'student', 'ولي الأمر يجب ربطه بملف ابنه الموجود');
                     sid = uid();
                     const td = JSON.parse(target.details);
@@ -572,12 +756,25 @@ async function post(req: Request) {
                     sid = st.id;
                 }
                 need(!await one('SELECT id FROM links WHERE user_id=?', target.id), 'الحساب مرتبط بالفعل؛ راجع الإدارة', 409);
-                ops.push(statement('INSERT INTO links VALUES(?,?,?)', uid(), target.id, sid));
+                linkOpIndex = ops.length;
+                const linkedStudentCheck = target.role === 'student' ? ' OR student_id=?' : '';
+                ops.push(statement(
+                    `INSERT INTO links SELECT ?,?,? WHERE NOT EXISTS (SELECT 1 FROM links WHERE user_id=?${linkedStudentCheck})`,
+                    uid(), target.id, sid, target.id, ...(target.role === 'student' ? [sid] : [])
+                ));
+            }
+        }
+        if (decision === 'rejected') {
+            const targetDetail = JSON.parse(target.details);
+            if (target.role === 'student' && targetDetail.activation_student_id) {
+                activationReleaseOpIndex = ops.length;
+                ops.push(statement("UPDATE records SET status='active',data=json_set(data,'$.rejected_user_id',?, '$.rejected_at',?) WHERE kind='activation_code' AND status='pending_activation' AND student_id=? AND json_extract(data,'$.pending_user_id')=?", target.id, now(), targetDetail.activation_student_id, target.id));
             }
         }
         const result = {...detail, reviewer_id: u.id, reviewed: now(), reason: str(d.reason), student_id: sid};
-        ops.unshift(statement('UPDATE records SET status=?,data=? WHERE id=?', decision, JSON.stringify(result), r.id));
-        ops.push(statement('UPDATE users SET status=? WHERE id=?', decision === 'approved' ? 'active' : 'rejected', target.id), auditStmt(u.id, 'review_registration', r.id, {status: r.status}, {
+        ops.unshift(statement("UPDATE records SET status=?,data=? WHERE id=? AND kind='registration' AND status='pending'", decision, JSON.stringify(result), r.id));
+        const accountStatusOpIndex = ops.length;
+        ops.push(statement("UPDATE users SET status=? WHERE id=? AND status='pending'", decision === 'approved' ? 'active' : 'rejected', target.id), auditStmt(u.id, 'review_registration', r.id, {status: r.status}, {
             ...result,
             status: decision
         }), recordStmt(u.id, 'notification', {
@@ -585,23 +782,31 @@ async function post(req: Request) {
             status: 'unread',
             data: {text: decision === 'approved' ? 'تمت الموافقة على تسجيلك وربط حسابك بالحَلقة والبيانات الخاصة بك.' : 'لم تتم الموافقة على طلب التسجيل.'}
         }));
-        await database().batch(ops);
+        await database().batch(ops, (results: BatchOutcome[]) => {
+            need(results[0]?.changes === 1, 'تمت مراجعة الطلب بالفعل؛ حدّث الصفحة', 409);
+            need(results[accountStatusOpIndex]?.changes === 1, 'تغيرت حالة الحساب؛ حدّث الصفحة', 409);
+            if (linkOpIndex !== null) need(results[linkOpIndex + 1]?.changes === 1, 'تم ربط الحساب أو الملف بالفعل؛ حدّث الصفحة', 409);
+            if (activationConsumeOpIndex !== null) need(results[activationConsumeOpIndex + 1]?.changes === 1, 'كود التفعيل لم يعد صالحًا؛ لم يتم ربط الحساب', 409);
+            if (activationReleaseOpIndex !== null) need(results[activationReleaseOpIndex + 1]?.changes === 1, 'تعذر إعادة تفعيل الكود؛ حدّث الصفحة', 409);
+        });
         return {ok: true};
     }
     if (action === 'link') {
         admin(u);
-        const target = await one("SELECT * FROM users WHERE id=? AND status='active'", d.user_id);
+        const userId = str(d.user_id), studentId = str(d.student_id);
+        const target = await one("SELECT * FROM users WHERE id=? AND status='active'", userId);
         need(target && ['student', 'parent'].includes(target.role), 'اختر حساب طالب أو ولي أمر نشط');
-        await studentAccess(u, d.student_id);
-        if (target.role === 'student') need(!await one('SELECT id FROM links WHERE user_id=? AND student_id!=?', target.id, d.student_id), 'حساب الطالب مرتبط بملف آخر');
-        await database().batch([statement('INSERT OR IGNORE INTO links VALUES(?,?,?)', uid(), target.id, d.student_id), auditStmt(u.id, 'link', d.student_id, null, {user_id: target.id})]);
+        await studentAccess(u, studentId);
+        if (target.role === 'student') need(!await one('SELECT id FROM links WHERE user_id=? AND student_id!=?', target.id, studentId), 'حساب الطالب مرتبط بملف آخر');
+        await database().batch([statement('INSERT OR IGNORE INTO links VALUES(?,?,?)', uid(), target.id, studentId), auditStmt(u.id, 'link', studentId, null, {user_id: target.id})]);
         return {ok: true};
     }
     if (action === 'unlink') {
         admin(u);
-        const old = await one('SELECT * FROM links WHERE id=?', d.id);
+        const linkId = str(d.id);
+        const old = await one('SELECT * FROM links WHERE id=?', linkId);
         need(old);
-        await database().batch([statement('DELETE FROM links WHERE id=?', d.id), auditStmt(u.id, 'unlink', d.id, old, null)]);
+        await database().batch([statement('DELETE FROM links WHERE id=?', linkId), auditStmt(u.id, 'unlink', linkId, old, null)]);
         return {ok: true};
     }
     if (action === 'circle') {
@@ -609,7 +814,7 @@ async function post(req: Request) {
         need(str(d.name) && str(d.level) && str(d.schedule), 'أكمل اسم الحلقة والمستوى والمواعيد');
         const capacity = Number(d.capacity);
         need(Number.isInteger(capacity) && capacity > 0 && capacity < 1000, 'السعة غير صحيحة');
-        const id = d.id || uid();
+        const id = str(d.id) || uid();
         const old = d.id ? await one('SELECT * FROM circles WHERE id=?', id) : null;
         need(!d.id || old);
         const teachers = Array.isArray(d.teachers) ? d.teachers : [];
@@ -625,8 +830,8 @@ async function post(req: Request) {
     }
     if (action === 'student') {
         admin(u);
-        need(str(d.name).length >= 3 && str(d.level), 'اكتب الاسم والمستوى');
-        const id = d.id || uid();
+        need(str(d.name).length >= 3, 'اكتب اسم الطالب');
+        const id = str(d.id) || uid();
         const old = d.id ? await one('SELECT * FROM students WHERE id=?', id) : null;
         need(!d.id || old);
         if (d.circle_id) {
@@ -661,21 +866,87 @@ async function post(req: Request) {
         await database().batch(ops);
         return {ok: true, id};
     }
+    if (action === 'precreate_student') {
+        need(['admin', 'sheikh', 'assistant'].includes(u.role), 'غير مسموح', 403);
+        need(str(d.name).length >= 3, 'اكتب اسم الطالب');
+        need(d.circle_id, 'اختر الحلقة');
+        await circleAccess(u, str(d.circle_id));
+        const c = await one("SELECT * FROM circles WHERE id=? AND status='active'", str(d.circle_id));
+        need(c, 'الحلقة غير نشطة');
+        const count = await one("SELECT count(*) n FROM students WHERE circle_id=? AND status='active'", c.id);
+        need(count.n < c.capacity, 'الحلقة مكتملة');
+        const sid = uid();
+        const details = {
+            birthdate: str(d.birthdate),
+            guardian_name: str(d.guardian_name),
+            guardian_phone: str(d.guardian_phone),
+            address: str(d.address),
+            school: str(d.school),
+            notes: str(d.notes),
+            consent: !!d.consent,
+            gender: str(d.gender),
+            enrollment_date: d.enrollment_date ? date(d.enrollment_date) : now().slice(0, 10),
+            precreated_by_teacher: u.id
+        };
+        const issued = await activationCode();
+        await database().batch([
+            statement('INSERT INTO students VALUES(?,?,?,?,?,?,?,?)', sid, str(d.name, 120), str(d.phone, 30), c.id, str(d.level, 120), 'active', JSON.stringify(details), now()),
+            recordStmt(u.id, 'activation_code', {
+                student_id: sid,
+                circle_id: c.id,
+                status: 'active',
+                data: {code: issued.code, code_hash: issued.codeHash}
+            }),
+            auditStmt(u.id, 'precreate_student', sid, null, {name: str(d.name), circle_id: c.id, activation_issued: true})
+        ]);
+        return {ok: true, id: sid, code: issued.code};
+    }
+    if (action === 'issue_activation_code') {
+        need(['admin', 'sheikh', 'assistant'].includes(u.role), 'غير مسموح', 403);
+        const pupil = await studentAccess(u, str(d.student_id));
+        need(pupil.status === 'active', 'ملف الطالب غير نشط');
+        const circleId = str(pupil.circle_id);
+        need(circleId, 'الطالب ليس مرتبطًا بحَلقة');
+        await circleAccess(u, circleId);
+        await database().batch([statement("UPDATE records SET status='void',data=json_set(data,'$.cancelled',?) WHERE kind='activation_code' AND student_id=? AND status IN ('active','pending_activation')", now(), pupil.id)]);
+        const issued = await activationCode();
+        await database().batch([
+            recordStmt(u.id, 'activation_code', {
+                student_id: pupil.id,
+                circle_id: pupil.circle_id,
+                status: 'active',
+                data: {code: issued.code, code_hash: issued.codeHash}
+            }),
+            auditStmt(u.id, 'issue_activation_code', pupil.id, null, {student_id: pupil.id, circle_id: pupil.circle_id})
+        ]);
+        return {ok: true, code: issued.code};
+    }
+    if (action === 'cancel_activation_code') {
+        need(['admin', 'sheikh', 'assistant'].includes(u.role), 'غير مسموح', 403);
+        const pupil = await studentAccess(u, str(d.student_id));
+        const circleId = str(pupil.circle_id);
+        need(circleId, 'الطالب ليس مرتبطًا بحَلقة');
+        await circleAccess(u, circleId);
+        await database().batch([statement("UPDATE records SET status='void',data=json_set(data,'$.cancelled',?) WHERE kind='activation_code' AND student_id=? AND status IN ('active','pending_activation')", now(), pupil.id), auditStmt(u.id, 'cancel_activation_code', pupil.id, null, {student_id: pupil.id})]);
+        return {ok: true};
+    }
 // One transaction for the student's lesson; deterministic IDs make retries safe.
     if (action === 'lesson') {
         need(['admin', 'sheikh', 'assistant'].includes(u.role), 'غير مسموح', 403);
         const pupil = await studentAccess(u, d.student_id);
         need(pupil.status === 'active', 'ملف الطالب غير نشط');
         const day = date(d.date);
-        need(pupil.circle_id && pupil.circle_id === d.circle_id, 'تغيرت حلقة الطالب؛ أعد تحميل الصفحة');
-        await circleAccess(u, pupil.circle_id);
+        const circleId = str(pupil.circle_id);
+        need(circleId && circleId === str(d.circle_id), 'تغيرت حلقة الطالب؛ أعد تحميل الصفحة');
+        await circleAccess(u, circleId);
         const existing = await all("SELECT * FROM records WHERE student_id=? AND date=? AND status!='void' AND kind IN ('attendance','memorization','revision','plan','assessment')", pupil.id, day);
-        const items: any[] = [];
+        const items: LessonItem[] = [];
+        const attendanceInput = inputObject(d.attendance);
         if (d.attendance) {
             const value = {
-                attendance: pick(d.attendance.attendance, ['حاضر', 'غائب', 'متأخر', 'بعذر']),
-                check_in: str(d.attendance.check_in, 5),
-                check_out: str(d.attendance.check_out, 5)
+                attendance: pick(attendanceInput.attendance, ['حاضر', 'غائب', 'متأخر', 'بعذر']),
+                check_in: str(attendanceInput.check_in, 5),
+                check_out: str(attendanceInput.check_out, 5)
             };
             for (const t of [value.check_in, value.check_out]) need(!t || /^([01][0-9]|2[0-3]):[0-5][0-9]$/.test(t), 'وقت غير صحيح');
             need(!value.check_in || !value.check_out || value.check_out >= value.check_in, 'الانصراف يسبق الحضور');
@@ -685,21 +956,40 @@ async function post(req: Request) {
             }
             items.push({kind: 'attendance', data: value, status: 'active'});
         }
-        const attendance = d.attendance?.attendance || existing.find(r => r.kind === 'attendance') && JSON.parse(existing.find(r => r.kind === 'attendance').data).attendance;
+        const attendance = str(attendanceInput.attendance) || existing.find(r => r.kind === 'attendance') && JSON.parse(existing.find(r => r.kind === 'attendance').data).attendance;
         for (const kind of ['memorization', 'revision', 'plan']) {
             if (!d[kind]) continue;
-            const v = d[kind];
-            const from = Number(v.from), to = Number(v.to);
-            need(str(v.surah) && Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && to <= 286, 'راجع السورة والآيات');
-            const value: any = {surah: str(v.surah, 120), from, to, notes: str(v.notes, 1000)};
+            const v = inputObject(d[kind]);
+            const surah = surahByName(v.surah);
+            need(surah, 'اختر اسم سورة صحيحًا');
+            const value: Record<string, unknown> = {surah: surah!.name, notes: str(v.notes, 1000)};
             if (kind === 'plan') {
-                value.due = date(v.due);
-                need(value.due >= day, 'موعد المطلوب لا يسبق الحلقة');
+                const planType = pick(v.plan_type || 'جديد', planTypes);
+                value.plan_type = planType;
+                if (!revisionTypes.includes(planType)) {
+                    const from = Number(v.from), to = Number(v.to);
+                    need(Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && to <= surah!.verses, 'راجع السورة والآيات');
+                    value.from = from;
+                    value.to = to;
+                }
+            } else if (kind === 'memorization') {
+                const from = Number(v.from), to = Number(v.to);
+                need(Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && to <= surah!.verses, 'راجع السورة والآيات');
+                value.from = from;
+                value.to = to;
+                if (v.grade !== '' && v.grade !== undefined) {
+                    const grade = Number(v.grade);
+                    value.grade = grade;
+                    need(Number.isFinite(grade) && grade >= 0 && grade <= 100, 'التقييم من 0 إلى 100');
+                }
             } else {
                 need(['حاضر', 'متأخر'].includes(attendance), 'لا يمكن تسجيل تسميع لطالب غائب');
+                value.revision_type = pick(v.revision_type || 'ماضي قريب', revisionTypes);
+                if (v.rating) value.rating = pick(v.rating, ratings);
                 if (v.grade !== '' && v.grade !== undefined) {
-                    value.grade = Number(v.grade);
-                    need(Number.isFinite(value.grade) && value.grade >= 0 && value.grade <= 100, 'التقييم من 0 إلى 100');
+                    const grade = Number(v.grade);
+                    value.grade = grade;
+                    need(Number.isFinite(grade) && grade >= 0 && grade <= 100, 'التقييم من 0 إلى 100');
                 }
             }
             items.push({kind, data: value, status: kind === 'plan' ? 'assigned' : 'active'});
@@ -707,15 +997,27 @@ async function post(req: Request) {
         if (d.entries !== undefined) {
             need(Array.isArray(d.entries) && d.entries.length <= 40, 'يمكن حفظ 40 مقطعًا في المرة الواحدة');
             const keys = new Set();
+            const previousPlanIds = new Set();
             for (const entry of d.entries) {
                 const kind = pick(entry.kind, ['memorization', 'revision', 'plan', 'assessment']);
                 need(typeof entry.key === 'string' && /^[a-zA-Z0-9-]{16,80}$/.test(entry.key) && !keys.has(entry.key), 'معرّف المقطع غير صحيح أو مكرر');
                 keys.add(entry.key);
                 if (kind !== 'plan') need(['حاضر', 'متأخر'].includes(attendance), 'لا يمكن تسجيل تسميع أو اختبار لطالب غائب');
+                const previousPlanId = entry.previousPlanId ? str(entry.previousPlanId, 80) : '';
+                if (previousPlanId) {
+                    need(['memorization', 'revision'].includes(kind), 'لا يمكن ربط هذا النوع بالمطلوب السابق');
+                    need(/^[a-zA-Z0-9-]{16,80}$/.test(previousPlanId) && !previousPlanIds.has(previousPlanId), 'المطلوب السابق مكرر أو غير صحيح');
+                    previousPlanIds.add(previousPlanId);
+                    const sourcePlan = await one("SELECT * FROM records WHERE id=? AND student_id=? AND circle_id=? AND kind='plan' AND date<? AND status IN ('assigned','completed')", previousPlanId, pupil.id, pupil.circle_id, day);
+                    need(sourcePlan, 'المطلوب السابق لم يعد متاحًا لهذا الطالب', 409);
+                }
+                const data = learningData(kind, inputObject(entry.data));
+                if (previousPlanId) data.previous_plan_id = previousPlanId;
                 items.push({
                     kind,
                     key: entry.key,
-                    data: learningData(kind, entry.data || {}, day),
+                    sourcePlanId: previousPlanId || undefined,
+                    data,
                     status: kind === 'plan' ? 'assigned' : 'active'
                 });
             }
@@ -723,9 +1025,11 @@ async function post(req: Request) {
         need(attendance, 'حدد حضور الطالب أولًا');
         need(items.length, 'لا توجد بيانات جديدة للحفظ');
         const ops = [];
+        const sourcePlanUpdateIndexes: number[] = [];
         for (const item of items) {
-            const id = 'lesson-' + await digest(pupil.id + '|' + day + '|' + item.kind + (item.key ? '|' + item.key : ''));
-            const prior = existing.filter(r => item.key ? r.id === id : r.kind === item.kind);
+            const id = 'lesson-' + await digest(pupil.id + '|' + day + '|' + item.kind +
+                (item.sourcePlanId ? '|source|' + item.sourcePlanId : item.key ? '|' + item.key : ''));
+            const prior = existing.filter(r => item.sourcePlanId || item.key ? r.id === id : r.kind === item.kind);
             if (prior.length) {
                 need(prior.some(r => r.id === id && r.data === JSON.stringify(item.data)), 'يوجد سجل محفوظ بالفعل؛ حدّث الصفحة قبل المتابعة', 409);
                 continue;
@@ -738,18 +1042,26 @@ async function post(req: Request) {
                 data: item.data
             };
             ops.push(recordStmt(u.id, item.kind, value, id), auditStmt(u.id, 'lesson_' + item.kind, id, null, value));
+            if (item.sourcePlanId) {
+                sourcePlanUpdateIndexes.push(ops.length);
+                ops.push(statement("UPDATE records SET status='completed' WHERE id=? AND student_id=? AND circle_id=? AND kind='plan' AND date<? AND status IN ('assigned','completed')",
+                    item.sourcePlanId, pupil.id, pupil.circle_id, day));
+            }
         }
         if (ops.length) {
             ops.push(...await notifyStudent(u.id, pupil.id, 'تم تحديث متابعة الحلقة: الحضور والتسميع والمطلوب القادم.'));
-            await database().batch(ops);
+            await database().batch(ops, (results: BatchOutcome[]) => {
+                for (const index of sourcePlanUpdateIndexes) need(results[index]?.changes === 1,
+                    'تغيرت حالة المطلوب السابق؛ لم يتم حفظ المتابعة', 409);
+            });
         }
         return {ok: true};
     }
     if (action === 'record') {
         const kind = pick(d.kind, ['attendance', 'memorization', 'revision', 'assessment', 'plan', 'subscription', 'payment', 'note', 'expense', 'message', 'content', 'waitlist', 'salary_config']);
-        let data = d.data || {};
-        const sid = d.student_id || null;
-        let cid = d.circle_id || null, userId = d.user_id || null, amount = 0, status = 'active';
+        let data: InputData = inputObject(d.data);
+        const sid = str(d.student_id) || null;
+        let cid = str(d.circle_id) || null, userId = str(d.user_id) || null, amount = 0, status = 'active';
         const day = date(d.date || now().slice(0, 10));
         if (['attendance', 'memorization', 'revision', 'assessment', 'plan', 'note'].includes(kind)) {
             need(['admin', 'sheikh', 'assistant'].includes(u.role), 'غير مسموح', 403);
@@ -764,16 +1076,31 @@ async function post(req: Request) {
             if (data.check_in && data.check_out) need(data.check_out >= data.check_in, 'وقت الانصراف يسبق الحضور');
             need(!await one("SELECT id FROM records WHERE kind='attendance' AND student_id=? AND date=? AND status!='void'", sid, day), 'تم تسجيل حضور هذا الطالب لهذا اليوم');
         }
-        if ((['memorization', 'revision'].includes(kind) && data.rating) || kind === 'plan' && planTypes.includes(data.plan_type) || kind === 'assessment' && data.from_surah) {
-            data = learningData(kind, data, day);
+        if ((['memorization', 'revision'].includes(kind) && data.rating) || kind === 'plan' || kind === 'assessment' && data.from_surah) {
+            data = learningData(kind, inputObject(data));
         }
-        if (['memorization', 'revision', 'plan'].includes(kind)) {
-            need(str(data.surah) && Number(data.from) >= 1 && Number(data.to) >= Number(data.from) && Number(data.to) <= 286, 'راجع السورة ونطاق الآيات');
+        if (kind === 'revision') {
+            const surah = surahByName(str(data.surah));
+            need(surah, 'اختر اسم سورة صحيحًا');
+            data.surah = surah.name;
+        }
+        if (kind === 'memorization') {
+            const surah = surahByName(str(data.surah));
+            need(surah && Number(data.from) >= 1 && Number(data.to) >= Number(data.from) && Number(data.to) <= surah.verses, 'راجع السورة ونطاق الآيات');
+            data.surah = surah!.name;
             need(!data.grade || Number(data.grade) >= 0 && Number(data.grade) <= 100, 'التقييم من 0 إلى 100');
-            if (kind === 'plan') {
-                date(data.due);
-                status = 'assigned';
+        }
+        if (kind === 'plan') {
+            const surah = surahByName(str(data.surah));
+            const planType = pick(data.plan_type || 'جديد', planTypes);
+            need(surah, 'اختر اسم سورة صحيحًا');
+            data.surah = surah.name;
+            data.plan_type = planType;
+            if (!revisionTypes.includes(planType)) {
+                const from = Number(data.from), to = Number(data.to);
+                need(Number.isInteger(from) && Number.isInteger(to) && from >= 1 && to >= from && to <= surah.verses, 'راجع السورة والآيات');
             }
+            status = 'assigned';
         }
         if (kind === 'assessment') {
             need(str(data.title) && Number(data.score) >= 0 && Number(data.score) <= 100, 'حدد الاختبار والدرجة من 100');
@@ -850,7 +1177,7 @@ async function post(req: Request) {
             data
         };
         const ops = [recordStmt(u.id, kind, value, id), auditStmt(u.id, kind, id, null, value)];
-        if (sid && ['attendance', 'memorization', 'revision', 'assessment', 'plan', 'subscription', 'payment'].includes(kind)) ops.push(...await notifyStudent(u.id, sid, ({
+        const notificationText: Record<string, string> = {
             attendance: 'تم تحديث حضور الطالب',
             memorization: 'تم تسجيل حفظ جديد',
             revision: 'تم تسجيل المراجعة',
@@ -858,7 +1185,9 @@ async function post(req: Request) {
             plan: 'تم تحديد المطلوب للحلقة القادمة',
             subscription: 'تم إضافة اشتراك مستحق',
             payment: 'تم تسجيل دفعة جديدة'
-        } as any)[kind]));
+        };
+        const message = notificationText[kind];
+        if (sid && message) ops.push(...await notifyStudent(u.id, sid, message));
         await database().batch(ops);
         return {ok: true, id};
     }
@@ -981,7 +1310,7 @@ async function post(req: Request) {
         const exp = expenses.reduce((n, r) => n + r.amount, 0);
         const additions = money(d.additions || 0), deductions = money(d.deductions || 0);
         let sessionBase = 0;
-        const lines: any[] = [];
+        const lines: SalaryLine[] = [];
         if (c.method === 'session') {
             for (const r of attendance) {
                 const rd = JSON.parse(r.data);
@@ -1030,9 +1359,9 @@ async function post(req: Request) {
     }
     if (action === 'restore') {
         admin(u);
-        const snap = d.snapshot;
+        const snap = d.snapshot as BackupSnapshot;
         need(snap && snap.version === 1, 'صيغة النسخة غير صحيحة');
-        const columns: any = {
+        const columns: Record<string, string[]> = {
             users: ['id', 'name', 'phone', 'password', 'role', 'status', 'platform_id', 'details', 'created'],
             circles: ['id', 'name', 'level', 'type', 'schedule', 'capacity', 'status', 'details', 'created'],
             assignments: ['id', 'circle_id', 'user_id'],
@@ -1047,10 +1376,14 @@ async function post(req: Request) {
         const ops = [];
         for (const [table, cols] of Object.entries(columns) as [string, string[]][]) {
             need(Array.isArray(snap[table]), 'نسخة ناقصة');
-            for (const row of snap[table]) {
-                need(cols.every(c => c in row), 'سجل غير صالح');
+            const rows = snap[table];
+            need(Array.isArray(rows), 'نسخة ناقصة');
+            for (const row of rows) {
+                need(row && typeof row === 'object' && !Array.isArray(row), 'سجل غير صالح');
+                const backupRow = row as Record<string, unknown>;
+                need(cols.every(c => c in backupRow), 'سجل غير صالح');
                 need(++count <= 5000, 'استعادة هذه النسخة تتطلب تقسيمها من المسؤول التقني');
-                ops.push(statement(`INSERT OR IGNORE INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...cols.map(c => row[c])));
+                ops.push(statement(`INSERT OR IGNORE INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`, ...cols.map(c => backupRow[c])));
             }
         }
         ops.push(auditStmt(u.id, 'restore', 'system', null, {records: count, source: snap.created}));
@@ -1074,14 +1407,15 @@ async function post(req: Request) {
     throw new AppError('العملية غير متاحة', 404);
 }
 
-async function handle(req: Request, fn: (r: Request) => Promise<any>) {
+async function handle(req: Request, fn: (r: Request) => Promise<unknown>) {
     try {
         const r = await fn(req);
         if (r instanceof Response) return r;
         return Response.json(r, {headers: {'Cache-Control': 'no-store'}});
-    } catch (e: any) {
-        console.error('academy request failed', e.message);
-        const constraint = String(e.message).includes('phone_verification_required') ? 'تأكيد الهاتف مطلوب لاستخدام نفس الرقم لحساب آخر' : String(e.message).includes('staff_salary_locked') ? 'راجع الحضور المفتوح أو كشف المرتب المقفل؛ لم يتم حفظ التغيير' : String(e.message).includes('registration_conflict') ? 'تغيرت حالة الطلب أو صلاحية مراجعته؛ حدّث الصفحة' : String(e.message).includes('circle_full') ? 'الحلقة مكتملة؛ لم يتم حفظ التغيير' : String(e.message).includes('invalid_payment_balance') ? 'تغير الرصيد المستحق؛ حدّث الصفحة وراجع المبلغ' : String(e.message).includes('UNIQUE constraint') ? 'هذا السجل موجود بالفعل؛ حدّث الصفحة' : String(e.message).includes('circle_capacity_below_enrollment') ? 'السعة أقل من عدد الطلاب الحالي' : null;
+    } catch (e: unknown) {
+        const message = e instanceof Error ? e.message : String(e);
+        console.error('academy request failed', message);
+        const constraint = message.includes('phone_verification_required') ? 'تأكيد الهاتف مطلوب لاستخدام نفس الرقم لحساب آخر' : message.includes('staff_salary_locked') ? 'راجع الحضور المفتوح أو كشف المرتب المقفل؛ لم يتم حفظ التغيير' : message.includes('registration_conflict') ? 'تغيرت حالة الطلب أو صلاحية مراجعته؛ حدّث الصفحة' : message.includes('circle_full') ? 'الحلقة مكتملة؛ لم يتم حفظ التغيير' : message.includes('invalid_payment_balance') ? 'تغير الرصيد المستحق؛ حدّث الصفحة وراجع المبلغ' : message.includes('UNIQUE constraint') ? 'هذا السجل موجود بالفعل؛ حدّث الصفحة' : message.includes('circle_capacity_below_enrollment') ? 'السعة أقل من عدد الطلاب الحالي' : null;
         if (constraint) return Response.json({error: constraint}, {status: 409});
         return Response.json({error: e instanceof AppError ? e.message : 'تعذر إتمام العملية الآن. بياناتك المدخلة محفوظة في النموذج؛ حاول مجددًا.'}, {
             status: e instanceof AppError ? e.status : 500,

@@ -3,7 +3,97 @@ import React, {useEffect, useRef, useState} from 'react';
 import {ArrowRight, BookOpen, Check, ChevronLeft, Clock, LoaderCircle, Save, Search} from 'lucide-react';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '@/components/ui/select';
 import {toast} from 'sonner';
-import {learningSummary, planTypes, ratings} from '@/lib/learning';
+import {learningSummary, planTypes, ratings, revisionTypes} from '@/lib/learning';
+import {searchSurahs, surahByName} from '@/lib/quran';
+
+type LearningData = {
+    attendance?: string;
+    check_in?: string;
+    check_out?: string;
+    from?: string;
+    from_surah?: string;
+    notes?: string;
+    plan_type?: string;
+    previous_plan_id?: string;
+    rating?: string;
+    revision_type?: string;
+    score?: number | string;
+    surah?: string;
+    text?: string;
+    title?: string;
+    to?: string;
+    to_surah?: string;
+};
+type LessonUser = {id: string; name: string; role: string};
+type LessonCircle = {id: string; name: string; status: string};
+type LessonStudent = {id: string; name: string; level: string; circle_id: string; status: string};
+type LessonAssignment = {circle_id: string; user_id: string};
+type LessonRecord = {
+    id: string;
+    kind: string;
+    student_id: string | null;
+    circle_id: string | null;
+    user_id: string | null;
+    date: string;
+    status: string;
+    data: LearningData & {check_out?: string; previous_plan_id?: string};
+};
+type LessonEntry = {key: string; kind: string; previousPlanId?: string; sourcePlanId?: string; data: LearningData};
+type LessonDraft = {attendance?: string; check_in?: string; check_out?: string; entries?: LessonEntry[]};
+type LessonState = {
+    circles: LessonCircle[];
+    assignments: LessonAssignment[];
+    students: LessonStudent[];
+    records: LessonRecord[];
+    user: LessonUser;
+};
+type TeacherLessonProps = {
+    state: LessonState;
+    refresh: () => Promise<void>;
+    call: (action: string, data: object) => Promise<unknown>;
+    onOpen: (action: string, data: Record<string, unknown>) => void;
+};
+type LessonGroup = {id: string; kind: string; title: string; type?: string};
+
+function findPriorPlans(records: LessonRecord[], studentId: string, day: string) {
+    const transferredPlanIds = new Set(records.map(record => record.data.previous_plan_id).filter(Boolean));
+    const lessonRecords = records.filter(r => r.status !== 'void' && r.student_id === studentId &&
+        ['attendance', 'memorization', 'revision', 'plan', 'assessment'].includes(r.kind) && r.date < day);
+    const latestDate = lessonRecords.reduce((latest, record) => record.date > latest ? record.date : latest, '');
+    const latestRecords = lessonRecords.filter(record => record.date === latestDate);
+    const latestAttendance = latestRecords.find(record => record.kind === 'attendance');
+    const sourcePlans = latestAttendance && ['غائب', 'بعذر'].includes(latestAttendance.data.attendance || '')
+        ? lessonRecords.filter(record => record.kind === 'plan' && record.date < latestDate &&
+            ['assigned', 'completed'].includes(record.status) && !transferredPlanIds.has(record.id))
+        : latestRecords.filter(record => record.kind === 'plan' && ['assigned', 'completed'].includes(record.status) &&
+            !transferredPlanIds.has(record.id));
+    if (sourcePlans.length) {
+        const sourceDate = sourcePlans.reduce((latest, plan) => plan.date > latest ? plan.date : latest, '');
+        return sourcePlans.filter(plan => plan.date === sourceDate);
+    }
+    return [];
+}
+
+function appendPriorPlanEntries(entries: LessonEntry[], plans: LessonRecord[], saved: LessonRecord[]) {
+    const alreadyTransferred = new Set(saved.map(record => record.data.previous_plan_id).filter(Boolean));
+    const inDraft = new Set(entries.map(entry => entry.previousPlanId).filter(Boolean));
+    const additions = plans.filter(plan => !alreadyTransferred.has(plan.id) && !inDraft.has(plan.id)).map(plan => {
+        const planType = plan.data.plan_type || 'جديد';
+        const isRevision = planType === 'ماضي قريب' || planType === 'ماضي بعيد';
+        return {
+            key: crypto.randomUUID(),
+            kind: isRevision ? 'revision' : 'memorization',
+            previousPlanId: plan.id,
+            sourcePlanId: plan.id,
+            data: {
+                surah: plan.data.surah,
+                ...(isRevision ? {revision_type: planType} : {from: plan.data.from, to: plan.data.to}),
+                notes: plan.data.notes
+            }
+        };
+    });
+    return additions.length ? [...entries, ...additions] : entries;
+}
 
 const cairoDay = () => new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Africa/Cairo',
@@ -16,31 +106,45 @@ const clock = () => new Date().toLocaleTimeString('en-GB', {
     hour: '2-digit',
     minute: '2-digit'
 });
-const titles: any = {memorization: 'تسميع الجديد', revision: 'تسميع الماضي', plan: 'مطلوب الحلقة القادمة'};
-
-function Picker({value, onChange, options, label}: any) {
+function Picker({value, onChange, options, label}: {
+    value?: string;
+    onChange: (value: string) => void;
+    options: {id: string; name: string}[];
+    label: string;
+}) {
     return <Select dir="rtl" value={value || '__none'}
                    onValueChange={v => onChange(v === '__none' ? '' : v)}><SelectTrigger aria-label={label}><SelectValue
         placeholder={label}/></SelectTrigger><SelectContent><SelectItem
-        value="__none">{label}</SelectItem>{options.map((o: any) => <SelectItem key={o.id}
+        value="__none">{label}</SelectItem>{options.map(o => <SelectItem key={o.id}
                                                                                 value={o.id}>{o.name}</SelectItem>)}
     </SelectContent></Select>;
 }
 
-export default function TeacherLesson({state, refresh, call, onOpen}: any) {
-    const circles = state.circles.filter((c: any) => c.status === 'active' && state.assignments.some((a: any) => a.circle_id === c.id && a.user_id === state.user.id));
-    const [circle, setCircle] = useState(circles[0]?.id || ''), [day, setDay] = useState(cairoDay), [studentId, setStudentId] = useState(''), [query, setQuery] = useState(''), [drafts, setDrafts] = useState<any>({}), [busy, setBusy] = useState(false), [error, setError] = useState('');
+export default function TeacherLesson({state, refresh, call, onOpen}: TeacherLessonProps) {
+    const circles = state.circles.filter(c => c.status === 'active' && state.assignments.some(a => a.circle_id === c.id && a.user_id === state.user.id));
+    const lessonSessionKey = `teacher.lesson.${state.user.id}`;
+    const [circle, setCircle] = useState(() => {
+        if (typeof window === 'undefined') return circles[0]?.id || '';
+        const saved = sessionStorage.getItem(lessonSessionKey + '.circle');
+        return saved && circles.some(c => c.id === saved) ? saved : circles[0]?.id || '';
+    }), [day, setDay] = useState(() => {
+        if (typeof window === 'undefined') return cairoDay();
+        const saved = sessionStorage.getItem(lessonSessionKey + '.day');
+        return /^\d{4}-\d{2}-\d{2}$/.test(saved || '') ? saved! : cairoDay();
+    }), [studentId, setStudentId] = useState(''), [query, setQuery] = useState(''), [drafts, setDrafts] = useState<Record<string, LessonDraft>>({}), [busy, setBusy] = useState(false), [error, setError] = useState('');
     const saving = useRef(false), heading = useRef<HTMLHeadingElement>(null);
-    const students = state.students.filter((s: any) => s.circle_id === circle && s.status === 'active').sort((a: any, b: any) => a.name.localeCompare(b.name, 'ar'));
-    const student = students.find((s: any) => s.id === studentId), key = studentId + '|' + day,
+    const students = state.students.filter(s => s.circle_id === circle && s.status === 'active').sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+    const student = students.find(s => s.id === studentId), key = studentId + '|' + day,
         draft = drafts[key] || {};
-    const records = state.records.filter((r: any) => r.status !== 'void'),
-        saved = records.filter((r: any) => r.student_id === studentId && r.date === day);
-    const attendance = saved.find((r: any) => r.kind === 'attendance'),
-        present = ['حاضر', 'متأخر'].includes(attendance?.data.attendance || draft.attendance);
-    const open = records.find((r: any) => r.kind === 'staff_attendance' && r.user_id === state.user.id && r.status === 'open');
-    const closed = records.some((r: any) => r.kind === 'staff_attendance' && r.user_id === state.user.id && r.circle_id === circle && r.date === cairoDay());
-    const done = students.filter((s: any) => records.some((r: any) => r.student_id === s.id && r.date === day && r.kind === 'attendance')).length;
+    const records = state.records.filter(r => r.status !== 'void'),
+        saved = records.filter(r => r.student_id === studentId && r.date === day);
+    const attendance = saved.find(r => r.kind === 'attendance'),
+        attendanceStatus = attendance?.data.attendance || draft.attendance || '',
+        present = ['حاضر', 'متأخر'].includes(attendanceStatus);
+    const priorPlans = findPriorPlans(records, studentId, day);
+    const open = records.find(r => r.kind === 'staff_attendance' && r.user_id === state.user.id && r.status === 'open');
+    const closed = records.some(r => r.kind === 'staff_attendance' && r.user_id === state.user.id && r.circle_id === circle && r.date === cairoDay());
+    const done = students.filter(s => records.some(r => r.student_id === s.id && r.date === day && r.kind === 'attendance')).length;
     const dirty = Object.keys(drafts).length > 0;
     useEffect(() => {
         const warn = (e: BeforeUnloadEvent) => {
@@ -53,15 +157,39 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
         return () => window.removeEventListener('beforeunload', warn);
     }, [dirty]);
 
-    function update(v: any) {
-        setDrafts((old: any) => ({...old, [key]: {...old[key], ...v}}));
+    function update(v: Partial<LessonDraft>) {
+        setDrafts(old => ({...old, [key]: {...old[key], ...v}}));
         setError('');
     }
 
     function choose(id: string) {
+        const selectedKey = id + '|' + day;
+        const selectedRecords = records.filter(r => r.student_id === id && r.date === day);
+        const selectedAttendance = selectedRecords.find(r => r.kind === 'attendance');
+        if (['حاضر', 'متأخر'].includes(selectedAttendance?.data.attendance || '')) {
+            const selectedPlans = findPriorPlans(records, id, day);
+            if (selectedPlans.length) setDrafts(current => {
+                const currentDraft = current[selectedKey] || {};
+                const currentEntries = currentDraft.entries || [];
+                const entries = appendPriorPlanEntries(currentEntries, selectedPlans, selectedRecords);
+                return entries === currentEntries ? current : {
+                    ...current,
+                    [selectedKey]: {...currentDraft, entries}
+                };
+            });
+        }
         setStudentId(id);
         setError('');
         requestAnimationFrame(() => heading.current?.focus());
+    }
+
+    function markAttendance(status: string) {
+        const entries = appendPriorPlanEntries(
+            draft.entries || [],
+            ['حاضر', 'متأخر'].includes(status) ? priorPlans : [],
+            saved
+        );
+        update({attendance: status, entries});
     }
 
     async function staff() {
@@ -72,8 +200,8 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
             await call('staff_attendance', {mode: open ? 'out' : 'in', circle_id: circle});
             await refresh();
             toast.success(open ? 'تم إنهاء الحلقة وتسجيل الانصراف' : 'تم تسجيل حضورك للحلقة');
-        } catch (e: any) {
-            toast.error(e.message);
+        } catch (e) {
+            toast.error(e instanceof Error ? e.message : 'تعذر تسجيل الحضور');
         } finally {
             saving.current = false;
             setBusy(false);
@@ -87,51 +215,59 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
         setBusy(true);
         setError('');
         try {
-            const payload: any = {student_id: student.id, circle_id: circle, date: day};
+            if (!student) return;
+            const payload: {student_id: string; circle_id: string; date: string; attendance?: Record<string, string>; entries?: LessonEntry[]} = {student_id: student.id, circle_id: circle, date: day};
             if (!attendance) payload.attendance = {
-                attendance: draft.attendance,
+                attendance: draft.attendance || '',
                 check_in: draft.check_in || '',
                 check_out: draft.check_out || ''
             };
-            const entries = (draft.entries || []).filter((x: any) => x.kind === 'plan' || present);
+            const entries = (draft.entries || []).filter(x => x.kind === 'plan' || present).map(entry => ({
+                ...entry,
+                previousPlanId: entry.sourcePlanId
+            }));
             if (entries.length) payload.entries = entries;
             if (Object.keys(payload).length === 3) {
                 toast.info('لا توجد بيانات جديدة للحفظ');
                 return;
             }
             await call('lesson', payload);
-            setDrafts((old: any) => {
+            setDrafts(old => {
                 const copy = {...old};
                 delete copy[key];
                 return copy;
             });
             await refresh();
             toast.success('تم حفظ متابعة ' + student.name);
-        } catch (e: any) {
-            setError(e.message);
+        } catch (e) {
+            setError(e instanceof Error ? e.message : 'تعذر حفظ المتابعة');
         } finally {
             saving.current = false;
             setBusy(false);
         }
     }
 
-    const next = students[students.findIndex((s: any) => s.id === studentId) + 1];
+    const next = students[students.findIndex(s => s.id === studentId) + 1];
     return <div className="lesson-workspace">
         <section className="lesson-controls panel"><label>الحلقة<Picker value={circle} onChange={(v: string) => {
             setCircle(v);
+            if (typeof window !== 'undefined') sessionStorage.setItem(lessonSessionKey + '.circle', v);
             setStudentId('');
             setQuery('');
             setError('');
         }} options={circles} label="اختر الحلقة"/></label><label>تاريخ المتابعة<input type="date" value={day}
                                                                                       onChange={e => {
-                                                                                          setDay(e.target.value);
+                                                                                          const nextDay = e.target.value;
+                                                                                          setDay(nextDay);
+                                                                                          if (typeof window !== 'undefined') sessionStorage.setItem(lessonSessionKey + '.day', nextDay);
                                                                                           setError('');
                                                                                       }} required/></label>
             <div className="lesson-count"><strong>{done} / {students.length}</strong><span>تم تسجيل حضورهم</span></div>
+            <button type="button" className="secondary" onClick={() => onOpen('precreate_student', {circle_id: circle, status: 'active'})}>إضافة طالب بكود تفعيل</button>
         </section>
         <section className="lesson-clock"><Clock size={22}/>
             <div>
-                <strong>{open ? 'أنت حاضر الآن في ' + (state.circles.find((c: any) => c.id === open.circle_id)?.name || 'الحلقة') : closed ? 'تم تسجيل حضورك لهذه الحلقة اليوم' : 'سجّل حضورك للحلقة اليوم'}</strong><small>مرتب
+                <strong>{open ? 'أنت حاضر الآن في ' + (state.circles.find(c => c.id === open.circle_id)?.name || 'الحلقة') : closed ? 'تم تسجيل حضورك لهذه الحلقة اليوم' : 'سجّل حضورك للحلقة اليوم'}</strong><small>مرتب
                 الحلقات يُحسب من حضورك وانصرافك، وليس من عدد الطلاب.</small></div>
             <button className={open ? 'secondary' : 'primary'} disabled={busy || !circle || (!open && closed)}
                     onClick={staff}>{open ? 'إنهاء الحلقة والانصراف' : closed ? 'الحضور مسجل' : 'بدء الحلقة'}</button>
@@ -146,14 +282,14 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
                                                                          onChange={e => setQuery(e.target.value)}/>
                     </div>
                     <div
-                        className="lesson-student-list">{students.filter((s: any) => s.name.includes(query)).map((s: any) => {
-                        const a = records.find((r: any) => r.student_id === s.id && r.date === day && r.kind === 'attendance');
+                        className="lesson-student-list">{students.filter(s => s.name.includes(query)).map(s => {
+                        const a = records.find(r => r.student_id === s.id && r.date === day && r.kind === 'attendance');
                         return <button key={s.id} className={'lesson-student ' + (studentId === s.id ? 'selected' : '')}
                                        onClick={() => choose(s.id)} aria-pressed={studentId === s.id}><span
                             className="lesson-initial">{s.name.slice(0, 1)}</span><span><strong>{s.name}</strong><small>{drafts[s.id + '|' + day] ? 'تعديلات لم تُحفظ' : a?.data.attendance || 'لم يُسجل بعد'}</small></span>{a ?
                             <Check size={18}/> : <ChevronLeft size={18}/>}</button>;
                     })}{!students.length && <p className="lesson-empty">لا يوجد طلاب نشطون في هذه
-                        الحلقة.</p>}{students.length > 0 && !students.some((s: any) => s.name.includes(query)) &&
+                        الحلقة.</p>}{students.length > 0 && !students.some(s => s.name.includes(query)) &&
                         <p className="lesson-empty">لا يوجد طالب بهذا الاسم.</p>}</div>
                 </aside>
                 {!student ? <section className="lesson-placeholder panel"><BookOpen size={32}/><h2>اختر طالبًا لبدء
@@ -165,9 +301,10 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
                             </button>
                             <h2 ref={heading} tabIndex={-1}>{student.name}</h2><span>{student.level}</span></header>
                         <fieldset disabled={busy} className="lesson-fields">
+                            <section className="lesson-block"><h3><span>٠</span> المطلوب السابق</h3>{priorPlans.length ? priorPlans.map(r => <div className="lesson-saved" key={r.id}><BookOpen size={17}/><span>{learningSummary('plan', r.data)}<small>سُجل في {r.date}</small></span></div>) : <p className="lesson-hint">لا يوجد مطلوب سابق مسجل لهذا الطالب.</p>}</section>
                             <section className="lesson-block"><h3><span>١</span> حضور الطالب</h3>{attendance ?
                                 <div className="lesson-saved"><Check
-                                    size={17}/><span>{attendance.data.attendance} {attendance.data.check_in && ' · ' + attendance.data.check_in} {attendance.data.check_out && ' — ' + attendance.data.check_out}</span>{['حاضر', 'متأخر'].includes(attendance.data.attendance) && !attendance.data.check_out &&
+                                    size={17}/><span>{attendance.data.attendance} {attendance.data.check_in && ' · ' + attendance.data.check_in} {attendance.data.check_out && ' — ' + attendance.data.check_out}</span>{(attendance.data.attendance === 'حاضر' || attendance.data.attendance === 'متأخر') && !attendance.data.check_out &&
                                     <button type="button" className="text-btn"
                                             onClick={() => onOpen('checkout', {id: attendance.id, time: clock()})}>تسجيل
                                         انصراف</button>}</div> : <>
@@ -175,9 +312,9 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
                                          aria-label="حالة حضور الطالب">{['حاضر', 'متأخر', 'غائب', 'بعذر'].map(v =>
                                         <button type="button" key={v} aria-pressed={draft.attendance === v}
                                                 className={draft.attendance === v ? 'selected' : ''}
-                                                onClick={() => update({attendance: v})}>{v}</button>)}</div>
+                                                onClick={() => markAttendance(v)}>{v}</button>)}</div>
                                     {present && <details className="lesson-times">
-                                        <summary>وقت الحضور والانصراف (اختياري)</summary>
+                                        <summary>وقت الحضور والانصراف</summary>
                                         <div className="lesson-range"><label>الحضور<input type="time"
                                                                                           value={draft.check_in || ''}
                                                                                           onChange={e => update({check_in: e.target.value})}/></label><label>الانصراف<input
@@ -186,35 +323,36 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
                                     </details>}</>}</section>
                             {[
                                 {id: 'memorization', kind: 'memorization', title: 'تسميع الجديد'},
-                                {id: 'near', kind: 'revision', type: 'ماضي قريب', title: 'الماضي القريب (اختياري)'},
-                                {id: 'far', kind: 'revision', type: 'ماضي بعيد', title: 'الماضي البعيد (اختياري)'},
-                                {id: 'assessment', kind: 'assessment', title: 'الاختبار (اختياري)'},
+                                {id: 'near', kind: 'revision', type: 'ماضي قريب', title: 'الماضي القريب'},
+                                {id: 'far', kind: 'revision', type: 'ماضي بعيد', title: 'الماضي البعيد'},
+                                {id: 'assessment', kind: 'assessment', title: 'الاختبار'},
                                 {id: 'plan', kind: 'plan', title: 'مطلوب الحلقة القادمة'}
-                            ].map((group, i) => {
-                                const rows = saved.filter((r: any) => r.kind === group.kind && (!group.type || r.data.revision_type === group.type || (!r.data.revision_type && group.id === 'near')));
-                                const entries = (draft.entries || []).filter((x: any) => x.kind === group.kind && (!group.type || x.data.revision_type === group.type));
+                            ].map((group: LessonGroup, i) => {
+                                const rows = saved.filter(r => r.kind === group.kind && (!group.type || r.data.revision_type === group.type || (!r.data.revision_type && group.id === 'near')));
+                                const entries = (draft.entries || []).filter(x => x.kind === group.kind && (!group.type || x.data.revision_type === group.type));
                                 const allowed = group.kind === 'plan' || present;
                                 return <section className="lesson-block" key={group.id}>
-                                    <div className="lesson-block-title"><h3><span>{i + 2}</span>{group.title}</h3></div>
-                                    {rows.map((r: any) => <div className="lesson-saved" key={r.id}><Check
+                                    <div className="lesson-block-title"><h3><span>{i + 2}</span>{group.title}</h3>{allowed && group.id === 'near' && <button type="button" className="lesson-surah-plus" aria-label="إضافة سورة للماضي القريب" onClick={() => update({entries: [...(draft.entries || []), {key: crypto.randomUUID(), kind: 'revision', data: {revision_type: 'ماضي قريب'}}]})}>+</button>}</div>
+                                    {rows.map(r => <div className="lesson-saved" key={r.id}><Check
                                         size={17}/><span>{learningSummary(r.kind, r.data)}{r.data.notes &&
                                         <small>{r.data.notes}</small>}</span>
-                                    </div>)}{allowed && entries.map((entry: any, index: number) => <LearningEntry
-                                    key={entry.key} entry={entry} index={index} day={day}
-                                    onChange={(data: any) => update({
-                                        entries: draft.entries.map((x: any) => x.key === entry.key ? {
+                                    </div>)}{allowed && entries.map((entry, index: number) => <LearningEntry
+                                    key={entry.key} entry={entry} index={index}
+                                    onChange={data => update({
+                                        entries: (draft.entries || []).map(x => x.key === entry.key ? {
                                             ...x,
-                                            data
+                                            data,
+                                            ...(x.previousPlanId ? {sourcePlanId: x.previousPlanId} : {})
                                         } : x)
                                     })}
-                                    onRemove={() => update({entries: draft.entries.filter((x: any) => x.key !== entry.key)})}/>)}{allowed ?
+                                    onRemove={() => update({entries: (draft.entries || []).filter(x => x.key !== entry.key)})}/>)}{allowed && group.id !== 'near' ?
                                     <button type="button" className="secondary lesson-add" onClick={() => update({
                                         entries: [...(draft.entries || []), {
                                             key: crypto.randomUUID(),
                                             kind: group.kind,
                                             data: {...(group.type ? {revision_type: group.type} : {}), ...(group.kind === 'plan' ? {plan_type: 'جديد'} : {})}
                                         }]
-                                    })}>+ {group.kind === 'assessment' ? 'إضافة اختبار' : group.kind === 'plan' ? 'إضافة مطلوب' : 'إضافة مقطع'}</button> :
+                                    })}>+ {group.kind === 'assessment' ? 'إضافة اختبار' : group.kind === 'plan' ? 'إضافة مطلوب' : 'إضافة مقطع'}</button> : allowed ? null :
                                     <p className="lesson-hint">متاح للطالب الحاضر أو المتأخر.</p>}</section>;
                             })}
 
@@ -234,48 +372,61 @@ export default function TeacherLesson({state, refresh, call, onOpen}: any) {
     </div>;
 }
 
-function LearningEntry({entry, index, day, onChange, onRemove}: any) {
+function LearningEntry({entry, index, onChange, onRemove}: {
+    entry: LessonEntry;
+    index: number;
+    onChange: (data: LearningData) => void;
+    onRemove: () => void;
+}) {
     const v = entry.data, kind = entry.kind;
     const set = (name: string, value: string) => onChange({...v, [name]: value});
+    const selectedSurah = surahByName(v.surah);
+    const listId = `surah-${entry.key}`;
     return <div className="learning-entry">
         <div className="spread"><strong>{kind === 'assessment' ? 'اختبار' : 'مقطع'} {index + 1}</strong>
             <button type="button" className="text-btn danger-text" onClick={onRemove}>إزالة</button>
         </div>
         <div className="lesson-learning">
             {kind === 'plan' &&
-                <label>نوع المطلوب<Picker value={v.plan_type} onChange={(x: string) => set('plan_type', x)}
+                <label>نوع المطلوب<Picker value={v.plan_type} onChange={(x: string) => onChange({
+                    ...v,
+                    plan_type: x,
+                    ...(revisionTypes.includes(x) ? {from: undefined, to: undefined} : {})
+                })}
                                           options={planTypes.map(x => ({id: x, name: x}))}
                                           label="نوع المطلوب"/></label>}
             {kind === 'assessment' ?
-                <div className="lesson-range"><label>من سورة<input required maxLength={120} value={v.from_surah || ''}
-                                                                   onChange={e => set('from_surah', e.target.value)}/></label><label>إلى
-                    سورة<input required maxLength={120} value={v.to_surah || ''}
-                               onChange={e => set('to_surah', e.target.value)}/></label></div> : <><label>السورة<input
-                    required maxLength={120} value={v.surah || ''} onChange={e => set('surah', e.target.value)}
-                    placeholder="اسم السورة"/></label>
-                    <div className="lesson-range"><label>من آية<input required type="number" inputMode="numeric" min="1"
-                                                                      max="286" value={v.from || ''}
-                                                                      onChange={e => set('from', e.target.value)}/></label><label>إلى
-                        آية<input required type="number" inputMode="numeric" min={v.from || 1} max="286"
-                                  value={v.to || ''} onChange={e => set('to', e.target.value)}/></label></div>
-                </>}
+                <div className="lesson-range">
+                    <label>من سورة<input required list={listId + '-from'} maxLength={120} value={v.from_surah || ''} onChange={e => set('from_surah', e.target.value)}/><SurahOptions id={listId + '-from'} query={v.from_surah || ''}/></label>
+                    <label>إلى سورة<input required list={listId + '-to'} maxLength={120} value={v.to_surah || ''} onChange={e => set('to_surah', e.target.value)}/><SurahOptions id={listId + '-to'} query={v.to_surah || ''}/></label>
+                </div> :
+                <>
+                    <label>السورة<input required list={listId} maxLength={120} value={v.surah || ''} onChange={e => set('surah', e.target.value)} placeholder="اكتب اسم السورة"/><SurahOptions id={listId} query={v.surah || ''}/></label>
+                    {kind !== 'revision' && !(kind === 'plan' && revisionTypes.includes(v.plan_type || '')) && <div className="lesson-range">
+                        <label>من آية<input required type="number" inputMode="numeric" min="1" max={selectedSurah?.verses || 286} value={v.from || ''} onChange={e => set('from', e.target.value)}/></label>
+                        <label>إلى آية<input required type="number" inputMode="numeric" min={v.from || 1} max={selectedSurah?.verses || 286} value={v.to || ''} onChange={e => set('to', e.target.value)}/></label>
+                    </div>}
+                </>
+            }
             {['memorization', 'revision'].includes(kind) &&
                 <label>التقدير<Picker value={v.rating} onChange={(x: string) => set('rating', x)}
                                       options={ratings.map(x => ({id: x, name: x}))} label="اختر التقدير"/></label>}
-            {['revision', 'assessment'].includes(kind) &&
-                <label>{kind === 'revision' ? 'النسبة المئوية (اختياري)' : 'نتيجة الاختبار ٪'}<input type="number"
+            {kind === 'assessment' &&
+                <label>نتيجة الاختبار ٪<input type="number"
                                                                                                      min="0" max="100"
                                                                                                      step="0.01"
                                                                                                      inputMode="decimal"
-                                                                                                     required={kind === 'assessment'}
-                                                                                                     value={(kind === 'assessment' ? v.score : v.percentage) ?? ''}
-                                                                                                     onChange={e => set(kind === 'assessment' ? 'score' : 'percentage', e.target.value)}/></label>}
-            {kind === 'plan' && <label>موعد الحلقة القادمة<input required type="date" min={day} value={v.due || ''}
-                                                                 onChange={e => set('due', e.target.value)}/></label>}
+                                                                                                     required
+                                                                                                     value={v.score ?? ''}
+                                                                                                     onChange={e => set('score', e.target.value)}/></label>}
             <details>
-                <summary>ملاحظات (اختياري)</summary>
+                <summary>ملاحظات</summary>
                 <textarea aria-label="ملاحظات المقطع" maxLength={1000} rows={2} value={v.notes || ''}
                           onChange={e => set('notes', e.target.value)}/></details>
         </div>
     </div>;
+}
+
+function SurahOptions({id, query}: {id: string; query: string}) {
+    return <datalist id={id}>{searchSurahs(query).map(s => <option key={s.number} value={s.name}>{s.number}. {s.name} — {s.verses} آية</option>)}</datalist>;
 }
