@@ -1,5 +1,4 @@
 # Dar Al-Tifl Deployment Runbook
-
 This document describes the production deployment process for future maintainers
 and Copilot sessions. It reflects the current VPS installation and should be
 updated if the hosting layout, service manager, or application runtime changes.
