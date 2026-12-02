@@ -1137,7 +1137,7 @@ function Stat({title, value, icon: Icon, footer, tone}: any) {
 }
 
 function Auth({state, refresh, portal}: any) {
-    const [mode, setMode] = useState(state.setup && (!portal || portal === 'admin') ? 'setup' : 'login'), [v, setV] = useState<any>({role: (portal && portal !== 'admin') ? portal : 'student'}), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [success, setSuccess] = useState('');
+    const [mode, setMode] = useState(state.setup && (!portal || portal === 'admin') ? 'setup' : 'login'), [v, setV] = useState<any>({role: portal || 'student'}), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [success, setSuccess] = useState('');
     const [options, setOptions] = useState<any[]>([]), [optionsError, setOptionsError] = useState(''), [otpEnabled, setOtpEnabled] = useState(false), [channel, setChannel] = useState('sms'), [code, setCode] = useState(''), [sent, setSent] = useState(false), [cooldown, setCooldown] = useState(0);
     useEffect(() => {
         if (!cooldown) return;
